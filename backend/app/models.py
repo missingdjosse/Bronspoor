@@ -1,11 +1,30 @@
 import json
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints, computed_field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    StringConstraints,
+    ValidationError,
+    computed_field,
+    field_validator,
+)
 
 ClaimType = Literal["statistical", "historical", "scientific", "other"]
 ClaimStatus = Literal["open", "investigating", "reviewed", "dismissed"]
 AnalysisProvider = Literal["ollama", "heuristic"]
+
+
+def public_url(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        url = HttpUrl(str(HttpUrl(value)))
+    except ValidationError:
+        return None
+    return str(url) if not (url.username or url.password) else None
 
 
 class InputModel(BaseModel):
@@ -29,11 +48,14 @@ class ClaimContext(InputModel):
     spans: list[ClaimSpan] = Field(min_length=1, max_length=10000)
 
 
-class ClaimContentEdit(InputModel):
+class ClaimNarrativeEdit(InputModel):
     text: str = Field(min_length=1, max_length=10000)
     reason: str = Field(min_length=1, max_length=3000)
-    query: str = Field(min_length=2, max_length=300)
     notes: str = Field(max_length=10000)
+
+
+class ClaimContentEdit(ClaimNarrativeEdit):
+    query: str = Field(min_length=2, max_length=300)
 
 
 class ClaimStatusEdit(InputModel):
@@ -46,6 +68,7 @@ class ClaimEdit(ClaimContentEdit, ClaimStatusEdit):
 
 class SearchRequest(InputModel):
     query: str = Field(min_length=2, max_length=300)
+    subject: str | None = Field(default=None, min_length=2, max_length=100)
 
 
 class SourceEdit(InputModel):
@@ -90,6 +113,17 @@ class SegmentView(BaseModel):
     text: str
 
 
+class RelevanceSignal(BaseModel):
+    kind: Literal["subject", "term", "relation"]
+    field: Literal["title", "description"]
+    match: str
+
+
+class SourceRelevance(BaseModel):
+    score: int
+    signals: list[RelevanceSignal]
+
+
 class SourceMetadata(BaseModel):
     doi: str | None = None
     year: int | None = None
@@ -100,8 +134,16 @@ class SourceMetadata(BaseModel):
     source_type: str | None = None
     organization: str | None = None
     original_url: HttpUrl | None = None
+    search_url: HttpUrl | None = None
     title_terms: list[str] = Field(default_factory=list)
     abstract_terms: list[str] = Field(default_factory=list)
+    relevance: SourceRelevance | None = None
+
+    @field_validator("search_url", mode="before")
+    @classmethod
+    def legacy_search_url(cls, value: object) -> str | None:
+        # Older imports did not validate the original provider link's length.
+        return public_url(value)
 
 
 class SourceView(BaseModel):
@@ -119,7 +161,11 @@ class SourceView(BaseModel):
     @computed_field
     @property
     def metadata(self) -> SourceMetadata:
-        return SourceMetadata.model_validate(json.loads(self.provenance).get("metadata", {}))
+        provenance = json.loads(self.provenance)
+        metadata = provenance.get("metadata", {})
+        return SourceMetadata.model_validate(
+            {**metadata, "search_url": provenance.get("url") if self.query else None}
+        )
 
 
 class ClaimRecord(ClaimEdit):
@@ -164,7 +210,19 @@ class HealthView(BaseModel):
     whisper_model: str
 
 
+class ProviderSearchStats(BaseModel):
+    provider: Literal["Wikipedia", "Crossref"]
+    query: str
+    requested: int
+    received: int | None
+    relevant: int | None
+    filtered: int | None
+    error: str | None = None
+
+
 class SearchResponse(BaseModel):
     sources: list[SourceView]
     warnings: list[str]
     found: int
+    providers: list[ProviderSearchStats]
+    new_source_ids: list[str]

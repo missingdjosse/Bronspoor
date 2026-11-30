@@ -1,12 +1,13 @@
 import json
 import time
 
+import pytest
 from conftest import FakeTranscriber, upload_ready, wait_for_analysis
 from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.main import create_app
-from app.models import ClaimSpan, Suggestion
+from app.models import ClaimSpan, SourceView, Suggestion
 
 
 def test_ai_deduplicates_only_identical_context_and_keeps_distinct_references(client, monkeypatch):
@@ -162,7 +163,7 @@ def test_sources_reject_unsafe_links_and_preserve_provenance(client, monkeypatch
     for url in ("javascript:alert(1)", "file:///etc/passwd", "https://user:secret@example.org/"):
         assert client.post(f"/api/claims/{claim['id']}/sources", json={**base, "url": url}).status_code == 422
 
-    async def fake_search(query, *, language, contact):
+    async def fake_search(query, *, language, contact, subject):
         assert language == "nl"
         return {
             "sources": [
@@ -176,6 +177,7 @@ def test_sources_reject_unsafe_links_and_preserve_provenance(client, monkeypatch
                 }
             ],
             "warnings": ["Wikipedia unavailable"],
+            "providers": [],
         }
 
     monkeypatch.setattr("app.main.search_sources", fake_search)
@@ -190,7 +192,115 @@ def test_sources_reject_unsafe_links_and_preserve_provenance(client, monkeypatch
     ).json()
     assert changed["provider"] == "Handmatig"
     assert json.loads(changed["provenance"])["url"] == source["url"]
+    assert changed["metadata"]["search_url"] == source["url"]
+    retried = client.post(f"/api/claims/{claim['id']}/search", json={"query": "new population terms"})
+    assert retried.status_code == 200
+    assert retried.json()["found"] == 1
+    assert retried.json()["new_source_ids"] == []
+    assert retried.json()["sources"] == [changed]
     assert client.delete(f"/api/sources/{source['id']}").status_code == 204
+
+
+@pytest.mark.parametrize("suffix", ["x" * 2100, ("x " * 800) + "x"])
+def test_legacy_invalid_provider_url_does_not_block_reading_the_source(suffix):
+    original = "https://doi.org/10.1234/" + suffix
+    source = SourceView(
+        id="source",
+        claim_id="claim",
+        title="Legacy",
+        url=original,
+        excerpt="",
+        provider="Crossref",
+        query="steel",
+        retrieved_at="2026-11-29T10:00:00Z",
+        notes="Bewaarde notitie",
+        provenance=json.dumps({"url": original}),
+    ).model_dump(mode="json")
+    assert source["metadata"]["search_url"] is None
+    assert source["url"] == original and source["notes"] == "Bewaarde notitie"
+
+
+def test_late_search_keeps_newer_query_and_previous_sources(client, monkeypatch):
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    started, release = Event(), Event()
+    recording = upload_ready(client)
+    claim = wait_for_analysis(client, recording["id"])["claims"][0]
+    path = f"/api/claims/{claim['id']}"
+    previous = client.post(
+        path + "/sources",
+        json={
+            "title": "Bewaarde bron",
+            "url": "https://example.org/old",
+            "excerpt": "",
+            "notes": "Bewaar mijn notitie",
+        },
+    ).json()
+
+    def candidate(query, url):
+        return {
+            "title": query,
+            "url": url,
+            "excerpt": "",
+            "provider": "Wikipedia",
+            "query": query,
+            "retrieved_at": "2026-11-29T10:00:00Z",
+        }
+
+    async def search(query, *, subject, language, contact):
+        assert subject == "staal"
+        urls = [previous["url"], "https://example.org/b"]
+        if query == "staal oude term":
+            started.set()
+            assert await asyncio.to_thread(release.wait, 5)
+            urls.append("https://example.org/a")
+        return {
+            "sources": [candidate(query, url) for url in urls],
+            "warnings": [],
+            "providers": [],
+        }
+
+    monkeypatch.setattr("app.main.search_sources", search)
+    search_path = path + "/search"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        older = pool.submit(client.post, search_path, json={"query": "staal oude term", "subject": "staal"})
+        try:
+            assert started.wait(5)
+            newer = client.post(search_path, json={"query": "staal nieuwe term", "subject": "staal"})
+            assert newer.status_code == 200
+            new_source = next(
+                source for source in newer.json()["sources"] if source["id"] in newer.json()["new_source_ids"]
+            )
+            changed_source = client.patch(
+                f"/api/sources/{new_source['id']}",
+                json={
+                    "title": "Aangepaste titel",
+                    "url": "https://example.org/b-review",
+                    "excerpt": "Aangepaste samenvatting",
+                    "notes": "Beoordeling van de journalist",
+                },
+            )
+            assert changed_source.status_code == 200
+            edited = client.patch(
+                path,
+                json={"text": claim["text"], "reason": claim["reason"], "notes": "Nieuw onderzoek"},
+            )
+            assert edited.status_code == 200
+            assert edited.json()["query"] == "staal nieuwe term"
+        finally:
+            release.set()
+        assert older.result(timeout=5).status_code == 200
+    saved = client.get(f"/api/recordings/{recording['id']}").json()["claims"][0]
+    assert saved["query"] == "staal nieuwe term"
+    assert saved["notes"] == "Nieuw onderzoek"
+    by_url = {source["url"]: source for source in saved["sources"]}
+    assert by_url[previous["url"]] == previous
+    assert "https://example.org/b" not in by_url
+    assert by_url["https://example.org/b-review"] == changed_source.json()
+    assert by_url["https://example.org/b-review"]["query"] == "staal nieuwe term"
+    assert by_url["https://example.org/a"]["query"] == "staal oude term"
 
 
 def test_worker_keeps_api_available_and_bounds_queue(tmp_path):

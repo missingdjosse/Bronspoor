@@ -124,9 +124,11 @@ test('Whisper → automatic suggestions → linked passages and live sources →
     'href',
     /^https:\/\//,
   );
-  const firstSource = sourcePanel.locator('.source-card').first();
+  const sourceId = await sourcePanel.locator('.source-card').first().getAttribute('id');
+  expect(sourceId).toBeTruthy();
+  const firstSource = sourcePanel.locator('#' + sourceId);
   await firstSource.getByText('Waarom gevonden?').click();
-  await expect(firstSource.getByText(/Titel:|Abstract:|Wikipedia vond/)).toBeVisible();
+  await expect(firstSource.getByText(/Zoekscore van het oorspronkelijke resultaat/)).toBeVisible();
   await firstSource.getByRole('button', { name: 'Bewerken', exact: true }).click();
   await firstSource.getByLabel('Notities').fill('Bronrelevantie controleren.');
   await firstSource.getByRole('button', { name: 'Opslaan' }).click();
@@ -152,7 +154,7 @@ test('Whisper → automatic suggestions → linked passages and live sources →
     route.fulfill({ status: 503, json: { detail: 'Testfout' } });
   await page.route(statusEndpoint, failStatus, { times: 1 });
   await status.selectOption('dismissed');
-  await expect(card.getByRole('alert')).toHaveText('Status opslaan mislukt.');
+  await expect(card.getByText('Status opslaan mislukt.', { exact: true })).toBeVisible();
   await expect(status).toHaveValue('investigating');
 
   await passage.getByRole('button', { name: 'Bewerken', exact: true }).click();

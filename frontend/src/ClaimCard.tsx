@@ -1,8 +1,8 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { api } from './api';
 import { SourceCard, SourceForm, SourceReference } from './SourceCard';
 import { claimOrigins, claimStatuses } from './types';
-import type { Claim, ClaimStatus, ClaimType } from './types';
+import type { Claim, ClaimStatus, ClaimType, SearchResult } from './types';
 
 const claimTypes: Record<ClaimType, string> = {
   statistical: 'Statistisch',
@@ -13,7 +13,7 @@ const claimTypes: Record<ClaimType, string> = {
 
 type SearchState =
   | { kind: 'idle' | 'loading' }
-  | { kind: 'result'; found: number; warnings: string[] }
+  | { kind: 'result'; result: SearchResult }
   | { kind: 'error'; message: string };
 
 function claimFields(claim: Claim) {
@@ -48,12 +48,31 @@ export function ClaimCard({
   const [editing, setEditing] = useState(false);
   const [fields, setFields] = useState(() => claimFields(claim));
   const [query, setQuery] = useState(claim.query);
+  const [subject, setSubject] = useState('');
   const [busy, setBusy] = useState(false);
   const [statusError, setStatusError] = useState('');
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const [search, setSearch] = useState<SearchState>({ kind: 'idle' });
   const [adding, setAdding] = useState(false);
+  const [sourceRefreshError, setSourceRefreshError] = useState(false);
+  const originalEditQuery = useRef(claim.query);
+  const searchVersion = useRef(0);
+  const sourceRefreshVersion = useRef(0);
   const sourcePanelId = `sources-${claim.id}`;
+
+  useLayoutEffect(() => {
+    if (hidden)
+      setSearch((previous) => (previous.kind === 'loading' ? { kind: 'idle' } : previous));
+    return () => {
+      ++searchVersion.current;
+    };
+  }, [hidden]);
+
+  function changeQuery(value: string) {
+    ++searchVersion.current;
+    setQuery(value);
+    setSearch({ kind: 'idle' });
+  }
 
   async function act(action: () => Promise<void>) {
     setBusy(true);
@@ -77,25 +96,50 @@ export function ClaimCard({
   }
 
   async function searchSources() {
-    if (search.kind === 'loading') return;
+    if (hidden || search.kind === 'loading') return;
+    const version = ++searchVersion.current;
     setSearch({ kind: 'loading' });
+    let result: SearchResult;
     try {
-      const result = await api<{ warnings: string[]; found: number }>(
-        `/claims/${claim.id}/search`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ query }),
-        },
-      );
-      setSearch({ kind: 'result', found: result.found, warnings: result.warnings });
-      await refresh();
-    } catch (error) {
-      setSearch({
-        kind: 'error',
-        message: error instanceof Error ? error.message : 'Probeer opnieuw.',
+      result = await api<SearchResult>(`/claims/${claim.id}/search`, {
+        method: 'POST',
+        body: JSON.stringify({ query, subject: subject.trim() || null }),
       });
+    } catch (error) {
+      if (version === searchVersion.current)
+        setSearch({
+          kind: 'error',
+          message: error instanceof Error ? error.message : 'Probeer opnieuw.',
+        });
+      return;
+    }
+    // A late search may have added history. Refresh the recording, but keep
+    // counters and feedback scoped to the active search.
+    if (version !== searchVersion.current && !result.new_source_ids.length) return;
+    if (version === searchVersion.current) setSearch({ kind: 'result', result });
+    await refreshSources(
+      () => version === searchVersion.current || result.new_source_ids.length > 0,
+    );
+  }
+
+  async function refreshSources(shouldReport = () => true) {
+    const version = ++sourceRefreshVersion.current;
+    let failed = false;
+    try {
+      await refresh();
+    } catch {
+      failed = true;
+    }
+    if (version === sourceRefreshVersion.current && (!failed || shouldReport())) {
+      setSourceRefreshError(failed);
     }
   }
+
+  const currentSources = new Set(search.kind === 'result' ? search.result.new_source_ids : []);
+  const orderedSources = [
+    ...claim.sources.filter((source) => currentSources.has(source.id)),
+    ...claim.sources.filter((source) => !currentSources.has(source.id)),
+  ];
 
   return (
     <article
@@ -183,8 +227,14 @@ export function ClaimCard({
             onSubmit={(event) => {
               event.preventDefault();
               void act(async () => {
-                await api(`/claims/${claim.id}`, { method: 'PATCH', body: JSON.stringify(fields) });
-                setQuery(fields.query);
+                const version = searchVersion.current;
+                const { query: editedQuery, ...narrative } = fields;
+                const queryChanged = editedQuery !== originalEditQuery.current;
+                await api(`/claims/${claim.id}`, {
+                  method: 'PATCH',
+                  body: JSON.stringify(queryChanged ? fields : narrative),
+                });
+                if (version === searchVersion.current && queryChanged) changeQuery(editedQuery);
                 setEditing(false);
                 await refresh();
               });
@@ -246,6 +296,7 @@ export function ClaimCard({
               type="button"
               className="text-button"
               onClick={() => {
+                originalEditQuery.current = claim.query;
                 setFields(claimFields(claim));
                 setEditing(true);
               }}
@@ -290,7 +341,7 @@ export function ClaimCard({
         {!sourcesOpen &&
           (claim.sources.length ? (
             <ul className="source-references" aria-label="Opgeslagen bronnen">
-              {claim.sources.slice(0, 2).map((source) => (
+              {orderedSources.slice(0, 2).map((source) => (
                 <li key={source.id}>
                   <SourceReference source={source} />
                 </li>
@@ -315,7 +366,8 @@ export function ClaimCard({
           </button>
         </div>
         <p className="small-notice" id={`source-search-help-${claim.id}`}>
-          Bij het zoeken wordt je zoekterm gedeeld met Wikipedia en Crossref.
+          Je bewerkbare zoekterm gaat naar Wikipedia en Crossref. Het onderwerp helpt de resultaten
+          rangschikken.
         </p>
         <form
           className="search-form"
@@ -325,14 +377,32 @@ export function ClaimCard({
             void searchSources();
           }}
         >
-          <input
-            aria-label={`Zoekterm voor claim ${index + 1}`}
-            required
-            minLength={2}
-            maxLength={300}
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-          />
+          <label>
+            Onderwerp (optioneel)
+            <input
+              value={subject}
+              minLength={2}
+              maxLength={100}
+              placeholder="Bijv. staal"
+              onChange={(event) => {
+                ++searchVersion.current;
+                setSubject(event.target.value);
+                setSearch({ kind: 'idle' });
+              }}
+            />
+          </label>
+          <label>
+            Gerichte zoekterm
+            <input
+              aria-label={`Zoekterm voor claim ${index + 1}`}
+              required
+              minLength={2}
+              maxLength={300}
+              value={query}
+              placeholder="Onderwerp en vaktermen"
+              onChange={(event) => changeQuery(event.target.value)}
+            />
+          </label>
           <button
             className="button small"
             disabled={search.kind === 'loading'}
@@ -354,17 +424,40 @@ export function ClaimCard({
             Bronnen zoeken mislukt. {search.message}
           </p>
         )}
-        {search.kind === 'result' && search.warnings.length > 0 && (
-          <p role="alert" className="search-notice">
-            Bronprovider kon niet antwoorden. {search.warnings.join(' ')}
-          </p>
+        {search.kind === 'result' && (
+          <div className="search-notice">
+            <p role="status" aria-label="Zoeksamenvatting">
+              {search.result.found === 0 &&
+              search.result.providers.some((provider) => !provider.error)
+                ? 'Geen voldoende relevante resultaten. '
+                : ''}
+              Nieuw opgeslagen: {search.result.new_source_ids.length}.
+            </p>
+            <ul className="provider-counts" aria-label="Resultaten per provider">
+              {search.result.providers.map((provider) => (
+                <li key={provider.provider}>
+                  <strong>{provider.provider}</strong> · Zoekterm: {provider.query}
+                  {provider.error ? (
+                    <p role="alert">{provider.error}</p>
+                  ) : (
+                    <p>
+                      {provider.received} ontvangen kandidaten · {provider.relevant} voldoende
+                      relevant · {provider.filtered} gefilterd. Maximaal {provider.requested}{' '}
+                      aangevraagd.
+                    </p>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
         )}
-        {search.kind === 'result' && search.found === 0 && search.warnings.length < 2 && (
-          <p role="status" className="search-notice">
-            {search.warnings.length
-              ? 'Geen resultaten bij de beschikbare provider'
-              : 'Geen resultaten voor deze zoekterm'}
-          </p>
+        {sourceRefreshError && (
+          <div className="search-notice">
+            <p role="alert">Opgeslagen bronnen konden niet worden opgehaald.</p>
+            <button type="button" className="text-button" onClick={() => void refreshSources()}>
+              Bronnenlijst verversen
+            </button>
+          </div>
         )}
         {adding && (
           <SourceForm
@@ -380,11 +473,14 @@ export function ClaimCard({
             }}
           />
         )}
-        {claim.sources.length > 0 && (
-          <p className="small-notice">Gevonden bronnen en eigen toevoegingen</p>
-        )}
-        {claim.sources.map((source) => (
-          <SourceCard key={source.id} source={source} refresh={refresh} onError={onError} />
+        {orderedSources.map((source) => (
+          <SourceCard
+            key={source.id}
+            source={source}
+            previouslySaved={!currentSources.has(source.id)}
+            refresh={refresh}
+            onError={onError}
+          />
         ))}
       </section>
     </article>

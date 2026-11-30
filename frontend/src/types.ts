@@ -13,9 +13,18 @@ export interface Source {
     organization: string | null;
     source_type: string | null;
     original_url: string | null;
+    search_url?: string | null;
     doi: string | null;
     title_terms: string[];
     abstract_terms: string[];
+    relevance?: {
+      score: number;
+      signals: {
+        kind: 'subject' | 'term' | 'relation';
+        field: 'title' | 'description';
+        match: string;
+      }[];
+    } | null;
   };
   id: string;
   claim_id: string;
@@ -27,6 +36,21 @@ export interface Source {
   retrieved_at: string;
   notes: string;
   provenance: string;
+}
+export interface ProviderSearchStats {
+  provider: 'Wikipedia' | 'Crossref';
+  query: string;
+  requested: number;
+  received: number | null;
+  relevant: number | null;
+  filtered: number | null;
+  error: string | null;
+}
+
+export interface SearchResult {
+  found: number;
+  providers: ProviderSearchStats[];
+  new_source_ids: string[];
 }
 export type ClaimStatus = 'open' | 'investigating' | 'reviewed' | 'dismissed';
 export const claimStatuses: Record<ClaimStatus, string> = {

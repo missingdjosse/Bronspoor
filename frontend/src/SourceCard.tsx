@@ -119,10 +119,12 @@ export function SourceForm({
 
 export function SourceCard({
   source,
+  previouslySaved,
   refresh,
   onError,
 }: {
   source: Source;
+  previouslySaved: boolean;
   refresh: () => Promise<void>;
   onError: (message: string) => void;
 }) {
@@ -146,13 +148,16 @@ export function SourceCard({
     metadata?.title_terms?.length ? `Titel: ${metadata.title_terms.join(', ')}` : '',
     metadata?.abstract_terms?.length ? `Abstract: ${metadata.abstract_terms.join(', ')}` : '',
   ].filter(Boolean);
+  const relevance = metadata?.relevance;
+  const signalLabels = { subject: 'Onderwerp', term: 'Vakterm', relation: 'Relatie' };
   return (
-    <div className="source-card">
+    <div className="source-card" id={`source-${source.id}`}>
       <div className="source-meta">
         <span>
           {source.provider === 'Handmatig'
             ? 'Handmatig · link niet gecontroleerd'
             : source.provider}
+          {source.query && previouslySaved ? ' · Eerder opgeslagen' : ''}
         </span>
         <span>Opgehaald: {new Date(source.retrieved_at).toLocaleDateString('nl-BE')}</span>
       </div>
@@ -184,11 +189,37 @@ export function SourceCard({
           {source.query && (
             <details>
               <summary>Waarom gevonden?</summary>
-              <p>Zoekterm: {source.query}</p>
-              {source.provider === 'Wikipedia' && (
+              <p>
+                {source.provider === 'Handmatig'
+                  ? 'Zoekterm van de oorspronkelijke koppeling'
+                  : 'Providerquery'}
+                : {source.query}
+              </p>
+              {relevance ? (
+                <>
+                  <p>Zoekscore van het oorspronkelijke resultaat: {relevance.score}</p>
+                  <ul className="source-signals">
+                    {relevance.signals.map((signal, index) => (
+                      <li key={index}>
+                        {signalLabels[signal.kind]} ·{' '}
+                        {signal.field === 'title' ? 'Titel' : 'Beschrijving of abstract'}:{' '}
+                        {signal.match}
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              ) : (
+                <p>Bij deze eerdere zoekactie is geen gedeelde relevantiescore bewaard.</p>
+              )}
+              {metadata?.search_url && metadata.search_url !== source.url && (
+                <a href={metadata.search_url} target="_blank" rel="noopener noreferrer">
+                  Oorspronkelijk zoekresultaat
+                </a>
+              )}
+              {!relevance && source.provider === 'Wikipedia' && (
                 <p>Wikipedia vond deze pagina in zijn zoekindex.</p>
               )}
-              {source.provider === 'Crossref' && (
+              {!relevance && source.provider === 'Crossref' && (
                 <p>{matches.join(' · ') || 'Gevonden in de bibliografische index van Crossref.'}</p>
               )}
               {source.provider === 'Crossref' && metadata?.doi && <p>DOI: {metadata.doi}</p>}

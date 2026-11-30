@@ -29,6 +29,7 @@ from .models import (
     ClaimContentEdit,
     ClaimContext,
     ClaimEdit,
+    ClaimNarrativeEdit,
     ClaimRecord,
     ClaimSpan,
     ClaimStatusEdit,
@@ -346,16 +347,19 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         return detail(recording_id)
 
     @app.patch("/api/claims/{claim_id}", response_model=ClaimRecord)
-    def edit_claim(claim_id: str, body: ClaimEdit | ClaimContentEdit | ClaimStatusEdit):
+    def edit_claim(claim_id: str, body: ClaimEdit | ClaimContentEdit | ClaimNarrativeEdit | ClaimStatusEdit):
         if isinstance(body, ClaimEdit):
             sql = "UPDATE claims SET text=?,reason=?,query=?,notes=?,status=? WHERE id=? RETURNING *"
             params = (body.text, body.reason, body.query, body.notes, body.status, claim_id)
         elif isinstance(body, ClaimStatusEdit):
             sql = "UPDATE claims SET status=? WHERE id=? RETURNING *"
             params = (body.status, claim_id)
-        else:
+        elif isinstance(body, ClaimContentEdit):
             sql = "UPDATE claims SET text=?,reason=?,query=?,notes=? WHERE id=? RETURNING *"
             params = (body.text, body.reason, body.query, body.notes, claim_id)
+        else:
+            sql = "UPDATE claims SET text=?,reason=?,notes=? WHERE id=? RETURNING *"
+            params = (body.text, body.reason, body.notes, claim_id)
         row = db.one(sql, params)
         if row is None:
             raise HTTPException(404, "Niet gevonden.")
@@ -370,18 +374,38 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
 
     @app.post("/api/claims/{claim_id}/search", response_model=SearchResponse)
     async def search(claim_id: str, body: SearchRequest):
-        claim = require("claims", claim_id)
-        recording = require("recordings", claim["recording_id"])
-        result = await search_sources(
-            body.query, language=recording["language"], contact=settings.source_contact
-        )
+        # Save the submitted term before awaiting providers. An older result can
+        # add sources to this claim, but cannot restore an older term.
         with db.connect() as conn:
+            claim = conn.execute(
+                "UPDATE claims SET query=? WHERE id=? RETURNING recording_id", (body.query, claim_id)
+            ).fetchone()
+            if claim is None:
+                raise HTTPException(404, "Niet gevonden.")
+            recording = conn.execute(
+                "SELECT language FROM recordings WHERE id=?", (claim["recording_id"],)
+            ).fetchone()
+        result = await search_sources(
+            body.query, subject=body.subject, language=recording["language"], contact=settings.source_contact
+        )
+        added = []
+        with db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             if not conn.execute("SELECT id FROM claims WHERE id=?", (claim_id,)).fetchone():
                 raise HTTPException(404, "De claim werd ondertussen verwijderd.")
-            conn.execute("UPDATE claims SET query=? WHERE id=?", (body.query, claim_id))
+            # An edited link still represents its original provider hit.
+            previous_hits = {
+                json.loads(row["provenance"]).get("url")
+                for row in conn.execute(
+                    "SELECT provenance FROM sources WHERE claim_id=? AND query<>''", (claim_id,)
+                )
+            }
             for source in result["sources"]:
-                conn.execute(
-                    "INSERT OR IGNORE INTO sources (id,claim_id,title,url,excerpt,provider,query,retrieved_at,provenance) VALUES (?,?,?,?,?,?,?,?,?)",
+                if source["url"] in previous_hits:
+                    continue
+                inserted = conn.execute(
+                    """INSERT INTO sources (id,claim_id,title,url,excerpt,provider,query,retrieved_at,provenance)
+                       VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(claim_id,url) DO NOTHING RETURNING id""",
                     (
                         str(uuid4()),
                         claim_id,
@@ -393,11 +417,15 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
                         source["retrieved_at"],
                         json.dumps(source, ensure_ascii=False),
                     ),
-                )
+                ).fetchone()
+                if inserted is not None:
+                    added.append(inserted["id"])
         return {
             "sources": db.all("SELECT * FROM sources WHERE claim_id=? ORDER BY rowid", (claim_id,)),
             "warnings": result["warnings"],
             "found": len(result["sources"]),
+            "providers": result["providers"],
+            "new_source_ids": added,
         }
 
     @app.post("/api/claims/{claim_id}/sources", status_code=201, response_model=SourceView)

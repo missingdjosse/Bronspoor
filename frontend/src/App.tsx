@@ -49,6 +49,7 @@ export default function App() {
   const currentId = useRef<string | null>(null);
   const loadSequence = useRef(0);
   const readSequence = useRef(0);
+  const appliedReadSequence = useRef(0);
   const selectionSequence = useRef(0);
   const statusRequests = useRef(new Set<string>());
   const noteTranscriptSelection = useCallback(() => {
@@ -65,7 +66,11 @@ export default function App() {
       if (!isCurrent(id, view)) return;
       const sequence = ++readSequence.current;
       const result = await api<RecordingDetail>(`/recordings/${id}`);
-      if (isCurrent(id, view) && sequence === readSequence.current) setCurrent(result);
+      // A failed newer read must not discard an otherwise usable refresh.
+      if (isCurrent(id, view) && sequence > appliedReadSequence.current) {
+        appliedReadSequence.current = sequence;
+        setCurrent(result);
+      }
     },
     [isCurrent],
   );

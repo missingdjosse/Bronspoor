@@ -2,10 +2,11 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import App from './App';
+import { ClaimCard } from './ClaimCard';
 import { codePointOffset } from './api';
 import { Recorder } from './Recorder';
 import { Transcript } from './Transcript';
-import type { Claim, RecordingDetail } from './types';
+import type { Claim, RecordingDetail, SearchResult, Source } from './types';
 
 function fixture(): RecordingDetail {
   return {
@@ -33,6 +34,282 @@ function fixture(): RecordingDetail {
 }
 
 describe('Journalistieke werkruimte', () => {
+  it.each(['same claim', 'different claim'] as const)(
+    'keeps the newer search active when an older one finishes last on the %s',
+    async (target) => {
+      const user = userEvent.setup();
+      const recording = fixture();
+      const scope = recording.segments[0];
+      const first: Claim = {
+        id: 'a',
+        recording_id: recording.id,
+        segment_id: scope.id,
+        start_char: 0,
+        end_char: scope.text.length,
+        quote: scope.text,
+        text: scope.text,
+        reason: 'Controleer de meting.',
+        query: scope.text,
+        origin: 'manual',
+        status: 'open',
+        notes: '',
+        anchor_stale: false,
+        sources: [],
+      };
+      const second = {
+        ...first,
+        id: 'b',
+        quote: 'Een tweede controlepunt',
+        query: 'materiaal treksterkte',
+        sources: [],
+      };
+      const stored: Source = {
+        id: 'old',
+        claim_id: first.id,
+        title: 'Eerder bekeken bron',
+        url: 'https://example.org/old',
+        excerpt: '',
+        provider: 'Wikipedia',
+        query: 'vroegere zoekterm',
+        retrieved_at: '2026-11-29T12:00:00Z',
+        notes: 'Mijn bewaarde notitie',
+        provenance: '{}',
+      };
+      first.sources = [stored];
+      recording.claims = [first, second];
+      const active = target === 'same claim' ? first : second;
+      let failRefresh = false;
+      let holdRefresh = false;
+      let viewToken!: () => void;
+      let resumeRefresh!: () => void;
+      const refreshStarted = new Promise<void>((resolve) => {
+        viewToken = resolve;
+      });
+      const refreshGate = new Promise<void>((resolve) => {
+        resumeRefresh = resolve;
+      });
+      let release!: () => void;
+      let started!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const inFlight = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const response = (data: unknown) => new Response(JSON.stringify(data));
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string, init?: RequestInit) => {
+          if (url === '/api/recordings') return response([recording]);
+          if (url === '/api/recordings/r1') {
+            if (failRefresh) {
+              failRefresh = false;
+              return new Response(null, { status: 503 });
+            }
+            if (holdRefresh) {
+              holdRefresh = false;
+              viewToken();
+              await refreshGate;
+            }
+            return response(recording);
+          }
+          if (url === '/api/claims/a' && init?.method === 'PATCH') {
+            const payload = JSON.parse(String(init.body));
+            expect(payload).not.toHaveProperty('query');
+            Object.assign(first, payload);
+            return response(first);
+          }
+          if (url.endsWith('/search')) {
+            const claim = url.includes('/claims/a/') ? first : second;
+            const { query, subject } = JSON.parse(String(init?.body));
+            claim.query = query;
+            const late = query === 'staal vorige zoekterm';
+            if (late) {
+              started();
+              await gate;
+            } else {
+              expect(claim).toBe(active);
+              expect(subject).toBe('staal');
+            }
+            const hit = {
+              ...stored,
+              id: late ? 'late' : 'new',
+              claim_id: claim.id,
+              query,
+              url: late ? 'https://example.org/late' : 'https://example.org/new',
+              title: late ? 'Vertraagde zoektreffer' : 'Nieuwe technische bron',
+              notes: '',
+            };
+            const duplicate = claim.sources.some((source) => source.id === hit.id);
+            if (!duplicate) claim.sources.push(hit);
+            const result: SearchResult = {
+              found: 1,
+              new_source_ids: duplicate ? [] : [hit.id],
+              providers: [
+                {
+                  provider: 'Wikipedia',
+                  query,
+                  requested: 12,
+                  received: late ? 9 : 4,
+                  relevant: 1,
+                  filtered: late ? 8 : 3,
+                  error: null,
+                },
+              ],
+            };
+            return response(result);
+          }
+          return response({ status: 'ok', suggestion_provider: 'heuristic' });
+        }),
+      );
+      render(<App />);
+      const firstCard = await screen.findByRole('article', { name: first.quote });
+      if (active === first) {
+        await user.click(within(firstCard).getByText('Details en bewerken'));
+        await user.click(within(firstCard).getByRole('button', { name: 'Claim bewerken' }));
+        await user.type(
+          within(firstCard).getByLabelText('Jouw notities'),
+          'Mijn nieuwe claimnotitie',
+        );
+      }
+      await user.click(within(firstCard).getByRole('button', { name: 'Alle bronnen' }));
+      const firstTerm = within(firstCard).getByRole('textbox', { name: 'Zoekterm voor claim 1' });
+      expect(firstTerm).toHaveValue(first.quote);
+      await user.clear(firstTerm);
+      await user.type(firstTerm, 'staal vorige zoekterm');
+      await user.click(
+        within(firstCard).getByRole('button', { name: 'Zoek bronnen voor claim 1' }),
+      );
+      await inFlight;
+      if (active === second)
+        await user.click(screen.getByRole('button', { name: /Een tweede controlepunt/ }));
+      const activeCard = screen.getByRole('article', { name: active.quote });
+      if (active === second)
+        await user.click(within(activeCard).getByRole('button', { name: 'Zoek bronnen' }));
+      const nextTerm = within(activeCard).getByRole('textbox', { name: /Zoekterm voor claim/ });
+      await user.clear(nextTerm);
+      await user.type(nextTerm, 'staal technische zoekterm');
+      await user.type(within(activeCard).getByRole('textbox', { name: /Onderwerp/ }), 'staal');
+      await user.click(within(activeCard).getByRole('button', { name: /Zoek bronnen voor claim/ }));
+      expect(
+        await within(activeCard).findByRole('link', { name: /Nieuwe technische bron/ }),
+      ).toBeVisible();
+      if (active === first) {
+        await user.click(within(firstCard).getByRole('button', { name: 'Opslaan' }));
+        expect(await within(firstCard).findByText('Mijn nieuwe claimnotitie')).toBeVisible();
+        expect(first.query).toBe('staal technische zoekterm');
+      }
+      failRefresh = active === first;
+      holdRefresh = active === second;
+      await act(async () => release());
+      expect(nextTerm).toHaveValue('staal technische zoekterm');
+      expect(
+        within(activeCard).getByText(/4 ontvangen kandidaten.*1 voldoende relevant.*3 gefilterd/),
+      ).toBeVisible();
+      if (active === first) {
+        expect(await within(activeCard).findByRole('alert')).toHaveTextContent(
+          'Opgeslagen bronnen konden niet worden opgehaald.',
+        );
+        await user.click(
+          within(activeCard).getByRole('button', { name: 'Bronnenlijst verversen' }),
+        );
+        const late = await within(activeCard).findByRole('link', {
+          name: /Vertraagde zoektreffer/,
+        });
+        expect(
+          within(late.closest('.source-card') as HTMLElement).getByText(/Eerder opgeslagen/),
+        ).toBeVisible();
+        expect(within(activeCard).getByText(/Mijn bewaarde notitie/)).toBeVisible();
+      } else {
+        await refreshStarted;
+        failRefresh = true;
+        await user.click(
+          within(activeCard).getByRole('button', { name: /Zoek bronnen voor claim/ }),
+        );
+        expect(await within(activeCard).findByRole('alert')).toHaveTextContent(
+          'Opgeslagen bronnen konden niet worden opgehaald.',
+        );
+        expect(
+          within(activeCard).queryByRole('link', { name: /Vertraagde zoektreffer/ }),
+        ).not.toBeInTheDocument();
+        await act(async () => resumeRefresh());
+        await user.click(screen.getByRole('button', { name: new RegExp(first.quote) }));
+        expect(
+          await within(firstCard).findByRole('link', { name: /Vertraagde zoektreffer/ }),
+        ).toBeVisible();
+        expect(within(firstCard).queryByText(/9 ontvangen kandidaten/)).not.toBeInTheDocument();
+      }
+    },
+  );
+
+  it('keeps the retry option when an older refresh succeeds after a newer refresh fails', async () => {
+    const user = userEvent.setup();
+    const segment = fixture().segments[0];
+    const claim: Claim = {
+      id: 'a',
+      recording_id: 'r1',
+      segment_id: segment.id,
+      start_char: 0,
+      end_char: segment.text.length,
+      quote: segment.text,
+      text: segment.text,
+      reason: 'Controleer de meting.',
+      query: 'staal treksterkte',
+      origin: 'manual',
+      status: 'open',
+      notes: '',
+      anchor_stale: false,
+      sources: [],
+    };
+    let finishFirst!: () => void;
+    const firstRefresh = new Promise<void>((resolve) => {
+      finishFirst = resolve;
+    });
+    const refresh = vi
+      .fn<() => Promise<void>>()
+      .mockReturnValueOnce(firstRefresh)
+      .mockRejectedValueOnce(new Error('refresh failed'));
+    const search = vi.fn(async (_url: string, init: RequestInit) => {
+      const { query } = JSON.parse(String(init.body));
+      return new Response(JSON.stringify({ found: 1, new_source_ids: [query], providers: [] }));
+    });
+    vi.stubGlobal('fetch', search);
+    render(
+      <ClaimCard
+        claim={claim}
+        index={0}
+        timestamp="0:00"
+        hidden={false}
+        newInView={false}
+        onShowPassage={vi.fn()}
+        onExtendContext={vi.fn()}
+        onChangeStatus={vi.fn()}
+        onError={vi.fn()}
+        refresh={refresh}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: 'Zoek bronnen' }));
+    const searchButton = screen.getByRole('button', { name: /Zoek bronnen voor claim/ });
+    await user.click(searchButton);
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+    await user.type(screen.getByRole('textbox', { name: /Zoekterm voor claim/ }), ' drukbelasting');
+    await user.click(searchButton);
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Opgeslagen bronnen konden niet worden opgehaald.',
+    );
+    await act(async () => finishFirst());
+    expect(screen.getByRole('button', { name: 'Bronnenlijst verversen' })).toBeVisible();
+
+    search.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await user.click(searchButton);
+    expect(await screen.findByText(/Bronnen zoeken mislukt/)).toBeVisible();
+    const failedAttempt = search.mock.lastCall;
+    await user.click(searchButton);
+    await screen.findByRole('status', { name: 'Zoeksamenvatting' });
+    expect(search.mock.lastCall?.[1].body).toBe(failedAttempt?.[1].body);
+    expect(screen.queryByText(/Bronnen zoeken mislukt/)).not.toBeInTheDocument();
+  });
+
   it('preserves a newer transcript selection when an earlier marking finishes', async () => {
     const segment = fixture().segments[0];
     let finish!: (saved: boolean) => void;
