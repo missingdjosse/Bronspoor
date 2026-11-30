@@ -5,7 +5,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from .config import Settings
-from .db import Database
+from .db import Database, reserve_analysis
 
 logger = logging.getLogger(__name__)
 
@@ -27,8 +27,11 @@ class WhisperTranscriber:
 
             if self._model is None:
                 self._model = WhisperModel(self.settings.whisper_model, device="cpu", compute_type="int8")
+            language = self.settings.whisper_language
+            if language is not None and language not in self._model.supported_languages:
+                raise ValueError("WHISPER_LANGUAGE wordt niet ondersteund door het ingestelde Whisper-model.")
             segments, info = self._model.transcribe(
-                str(path), task="transcribe", language=None, beam_size=5, vad_filter=True
+                str(path), task="transcribe", language=language, beam_size=5, vad_filter=True
             )
             if info.duration > self.settings.max_duration_seconds:
                 raise ValueError("De opname is langer dan 30 minuten.")
@@ -40,7 +43,9 @@ class WhisperTranscriber:
             return result, info.language, info.duration
 
 
-def process_recording(db: Database, transcriber: Transcriber, recording_id: str, path: Path) -> None:
+def process_recording(
+    db: Database, transcriber: Transcriber, recording_id: str, path: Path, provider: str
+) -> bool:
     db.execute("UPDATE recordings SET status='transcribing' WHERE id=?", (recording_id,))
     try:
         segments, language, duration = transcriber.transcribe(path)
@@ -53,6 +58,7 @@ def process_recording(db: Database, transcriber: Transcriber, recording_id: str,
                 "UPDATE recordings SET status='ready',language=?,duration=?,error=NULL WHERE id=?",
                 (language, duration, recording_id),
             )
+            return reserve_analysis(conn, recording_id, provider)
     except Exception as exc:
         logger.exception("Transcription failed for %s", recording_id)
         message = (
@@ -61,3 +67,4 @@ def process_recording(db: Database, transcriber: Transcriber, recording_id: str,
             else "Transcriptie mislukt. Controleer het audiobestand en de modelinstallatie; zie de serverlog."
         )
         db.execute("UPDATE recordings SET status='failed',error=? WHERE id=?", (message, recording_id))
+        return False

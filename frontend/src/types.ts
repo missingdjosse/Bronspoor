@@ -29,6 +29,17 @@ export interface Source {
   provenance: string;
 }
 export type ClaimStatus = 'open' | 'investigating' | 'reviewed' | 'dismissed';
+export const claimStatuses: Record<ClaimStatus, string> = {
+  open: 'Te onderzoeken',
+  investigating: 'In onderzoek',
+  reviewed: 'Afgerond',
+  dismissed: 'Terzijde gelegd',
+};
+export const claimOrigins: Record<Claim['origin'], string> = {
+  manual: 'Handmatig gemarkeerd',
+  ollama: 'Door AI geselecteerd',
+  heuristic: 'Herkenningsregel',
+};
 export type ClaimType = 'statistical' | 'historical' | 'scientific' | 'other';
 export interface Claim {
   id: string;
@@ -57,6 +68,9 @@ export interface RecordingSummary {
   created_at: string;
 }
 export interface RecordingDetail extends RecordingSummary {
+  analysis_status: 'idle' | 'queued' | 'running' | 'completed' | 'failed';
+  analysis_provider: Health['suggestion_provider'] | null;
+  analysis_error: string | null;
   segments: Segment[];
   claims: Claim[];
 }

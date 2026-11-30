@@ -8,18 +8,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-import httpx
-from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import ValidationError
 
+from .analysis import AnalysisQueue
 from .config import Settings
-from .db import Database
+from .db import Database, reserve_analysis
 from .models import (
+    ClaimContentEdit,
     ClaimCreate,
     ClaimEdit,
     ClaimRecord,
+    ClaimStatusEdit,
     HealthView,
     RecordingSummary,
     RecordingView,
@@ -29,10 +30,8 @@ from .models import (
     SegmentView,
     SourceEdit,
     SourceView,
-    SuggestionResponse,
 )
 from .search import search_sources
-from .suggestions import claim_key, suggest
 from .transcription import Transcriber, WhisperTranscriber, process_recording
 
 logger = logging.getLogger(__name__)
@@ -59,8 +58,16 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         app.state.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="whisper")
         app.state.jobs = set()
         app.state.uploads_in_progress = 0
-        yield
-        app.state.worker.shutdown(wait=True)
+        app.state.analysis = AnalysisQueue(db, settings)
+        try:
+            yield
+        finally:
+            jobs = list(app.state.jobs)
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
+            await app.state.analysis.close()
+            await asyncio.to_thread(app.state.worker.shutdown, wait=True, cancel_futures=True)
 
     app = FastAPI(title="Bronspoor", version="0.1.0", lifespan=lifespan)
     app.state.db = db
@@ -86,20 +93,37 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         return row
 
     def detail(recording_id: str) -> dict:
-        row = require("recordings", recording_id)
-        row.pop("file_path")
-        row["segments"] = db.all(
-            "SELECT * FROM segments WHERE recording_id=? ORDER BY start", (recording_id,)
-        )
-        claims = db.all("SELECT * FROM claims WHERE recording_id=? ORDER BY rowid", (recording_id,))
-        segments = {s["id"]: s["text"] for s in row["segments"]}
-        for claim in claims:
-            claim["anchor_stale"] = (
-                segments[claim["segment_id"]][claim["start_char"] : claim["end_char"]] != claim["quote"]
-            )
-            claim["sources"] = db.all("SELECT * FROM sources WHERE claim_id=? ORDER BY rowid", (claim["id"],))
-        row["claims"] = claims
-        return row
+        with db.connect() as conn:
+            conn.execute("BEGIN")
+            recording = conn.execute("SELECT * FROM recordings WHERE id=?", (recording_id,)).fetchone()
+            if recording is None:
+                raise HTTPException(404, "Niet gevonden.")
+            row = dict(recording)
+            row.pop("file_path")
+            row["segments"] = [
+                dict(segment)
+                for segment in conn.execute(
+                    "SELECT * FROM segments WHERE recording_id=? ORDER BY start", (recording_id,)
+                )
+            ]
+            segments = {segment["id"]: segment["text"] for segment in row["segments"]}
+            claims = []
+            for stored_claim in conn.execute(
+                "SELECT * FROM claims WHERE recording_id=? ORDER BY rowid", (recording_id,)
+            ):
+                claim = dict(stored_claim)
+                claim["anchor_stale"] = (
+                    segments[claim["segment_id"]][claim["start_char"] : claim["end_char"]] != claim["quote"]
+                )
+                claim["sources"] = [
+                    dict(source)
+                    for source in conn.execute(
+                        "SELECT * FROM sources WHERE claim_id=? ORDER BY rowid", (claim["id"],)
+                    )
+                ]
+                claims.append(claim)
+            row["claims"] = claims
+            return row
 
     @app.get("/api/health", response_model=HealthView)
     def health():
@@ -148,11 +172,23 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         finally:
             await file.close()
             app.state.uploads_in_progress -= 1
-        future = asyncio.get_running_loop().run_in_executor(
-            app.state.worker, process_recording, db, engine, recording_id, path
-        )
-        app.state.jobs.add(future)
-        future.add_done_callback(app.state.jobs.discard)
+
+        async def finish_upload() -> None:
+            reserved = await asyncio.get_running_loop().run_in_executor(
+                app.state.worker,
+                process_recording,
+                db,
+                engine,
+                recording_id,
+                path,
+                app.state.analysis.provider,
+            )
+            if reserved:
+                app.state.analysis.schedule(recording_id)
+
+        task = asyncio.create_task(finish_upload())
+        app.state.jobs.add(task)
+        task.add_done_callback(app.state.jobs.discard)
         return detail(recording_id)
 
     @app.get("/api/recordings/{recording_id}", response_model=RecordingView)
@@ -188,107 +224,78 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         db.execute("UPDATE segments SET text=? WHERE id=?", (body.text, segment_id))
         return require("segments", segment_id)
 
-    @app.post("/api/recordings/{recording_id}/claims", status_code=201, response_model=RecordingView)
-    def create_claim(recording_id: str, body: ClaimCreate):
-        require("recordings", recording_id)
-        segment = require("segments", body.segment_id)
-        if (
-            segment["recording_id"] != recording_id
-            or segment["text"][body.start_char : body.end_char] != body.quote
-            or body.end_char > len(segment["text"])
-        ):
-            raise HTTPException(
-                422,
-                "Selectie komt niet overeen met het opgeslagen transcript. Vernieuw en selecteer opnieuw.",
-            )
-        claim_id = str(uuid4())
-        db.execute(
-            "INSERT OR IGNORE INTO claims (id,recording_id,segment_id,start_char,end_char,quote,text,reason,query,origin) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (
-                claim_id,
-                recording_id,
-                body.segment_id,
-                body.start_char,
-                body.end_char,
-                body.quote,
-                body.quote,
-                "Handmatig gemarkeerd. Controleer de oorspronkelijke bron en context.",
-                body.quote[:300],
-                "manual",
-            ),
-        )
-        return detail(recording_id)
-
-    @app.post("/api/recordings/{recording_id}/suggest", response_model=SuggestionResponse)
-    async def suggestions(recording_id: str):
-        row = require("recordings", recording_id)
-        if row["status"] != "ready":
-            raise HTTPException(409, "Het transcript is nog niet beschikbaar.")
-        segments = db.all("SELECT * FROM segments WHERE recording_id=? ORDER BY start", (recording_id,))
-        try:
-            provider, proposals = await suggest(settings, segments)
-        except (httpx.HTTPError, ValueError, KeyError, TypeError, ValidationError) as exc:
-            logger.warning("Suggestion provider failed (%s)", type(exc).__name__)
-            raise HTTPException(
-                502,
-                "Claimsuggesties niet beschikbaar. Controleer Ollama en het model. Je kunt passages zelf markeren.",
-            ) from exc
-        # Recheck the transcript after the remote call to avoid anchoring to edited text.
+    @app.post(
+        "/api/recordings/{recording_id}/claims",
+        status_code=201,
+        response_model=RecordingView,
+        responses={200: {"description": "De exacte selectie is al gekoppeld aan een claim."}},
+    )
+    def create_claim(recording_id: str, body: ClaimCreate, response: Response):
         with db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            current = {
-                r["id"]: r["text"]
-                for r in conn.execute("SELECT id,text FROM segments WHERE recording_id=?", (recording_id,))
-            }
-            if any(current.get(s["id"]) != s["text"] for s in segments):
-                raise HTTPException(409, "Het transcript is ondertussen gewijzigd. Vraag opnieuw suggesties.")
-            existing_keys = {
-                claim_key(claim["text"])
-                for claim in conn.execute("SELECT text FROM claims WHERE recording_id=?", (recording_id,))
-            }
-            added = 0
-            for proposal in proposals:
-                statement = proposal.statement or proposal.quote
-                key = claim_key(statement)
-                if key in existing_keys:
-                    continue
-                start = current[proposal.segment_id].index(proposal.quote)
-                inserted = conn.execute(
-                    "INSERT OR IGNORE INTO claims (id,recording_id,segment_id,start_char,end_char,quote,text,reason,query,origin,claim_type) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        str(uuid4()),
-                        recording_id,
-                        proposal.segment_id,
-                        start,
-                        start + len(proposal.quote),
-                        proposal.quote,
-                        statement,
-                        proposal.reason,
-                        proposal.query,
-                        provider,
-                        proposal.claim_type,
-                    ),
+            if conn.execute("SELECT 1 FROM recordings WHERE id=?", (recording_id,)).fetchone() is None:
+                raise HTTPException(404, "Niet gevonden.")
+            segment = conn.execute("SELECT * FROM segments WHERE id=?", (body.segment_id,)).fetchone()
+            if segment is None:
+                raise HTTPException(404, "Niet gevonden.")
+            if (
+                segment["recording_id"] != recording_id
+                or segment["text"][body.start_char : body.end_char] != body.quote
+                or body.end_char > len(segment["text"])
+            ):
+                raise HTTPException(
+                    422,
+                    "Selectie komt niet overeen met het opgeslagen transcript. Vernieuw en selecteer opnieuw.",
                 )
-                if inserted.rowcount:
-                    existing_keys.add(key)
-                    added += 1
-        return {
-            "provider": provider,
-            "recording": detail(recording_id),
-            "added": added,
-            "scope": "Ollama analyseert maximaal de eerste 16.000 tekens; maximaal 12 suggesties per aanvraag."
-            if provider == "ollama"
-            else "Herkenningsregels voor getallen en vergelijkingen; maximaal 12 suggesties per aanvraag.",
-        }
+            inserted = conn.execute(
+                """INSERT INTO claims (id,recording_id,segment_id,start_char,end_char,quote,text,reason,query,origin)
+                   VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(segment_id,start_char,end_char,quote) DO NOTHING""",
+                (
+                    str(uuid4()),
+                    recording_id,
+                    body.segment_id,
+                    body.start_char,
+                    body.end_char,
+                    body.quote,
+                    body.quote,
+                    "Handmatig gemarkeerd. Controleer de oorspronkelijke bron en context.",
+                    body.quote[:300],
+                    "manual",
+                ),
+            )
+            if not inserted.rowcount:
+                response.status_code = 200
+        return detail(recording_id)
+
+    @app.post("/api/recordings/{recording_id}/suggest", status_code=202, response_model=RecordingView)
+    async def suggestions(recording_id: str):
+        with db.connect() as conn:
+            reserved = reserve_analysis(conn, recording_id, app.state.analysis.provider)
+            if not reserved:
+                row = conn.execute("SELECT status FROM recordings WHERE id=?", (recording_id,)).fetchone()
+                if row is None:
+                    raise HTTPException(404, "Niet gevonden.")
+                if row["status"] != "ready":
+                    raise HTTPException(409, "Het transcript is nog niet beschikbaar.")
+        if reserved:
+            app.state.analysis.schedule(recording_id)
+        return detail(recording_id)
 
     @app.patch("/api/claims/{claim_id}", response_model=ClaimRecord)
-    def edit_claim(claim_id: str, body: ClaimEdit):
-        require("claims", claim_id)
-        db.execute(
-            "UPDATE claims SET text=?,reason=?,query=?,notes=?,status=? WHERE id=?",
-            (body.text, body.reason, body.query, body.notes, body.status, claim_id),
-        )
-        return require("claims", claim_id)
+    def edit_claim(claim_id: str, body: ClaimEdit | ClaimContentEdit | ClaimStatusEdit):
+        if isinstance(body, ClaimEdit):
+            sql = "UPDATE claims SET text=?,reason=?,query=?,notes=?,status=? WHERE id=? RETURNING *"
+            params = (body.text, body.reason, body.query, body.notes, body.status, claim_id)
+        elif isinstance(body, ClaimStatusEdit):
+            sql = "UPDATE claims SET status=? WHERE id=? RETURNING *"
+            params = (body.status, claim_id)
+        else:
+            sql = "UPDATE claims SET text=?,reason=?,query=?,notes=? WHERE id=? RETURNING *"
+            params = (body.text, body.reason, body.query, body.notes, claim_id)
+        row = db.one(sql, params)
+        if row is None:
+            raise HTTPException(404, "Niet gevonden.")
+        return row
 
     @app.delete("/api/claims/{claim_id}", status_code=204)
     def delete_claim(claim_id: str):

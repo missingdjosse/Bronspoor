@@ -4,6 +4,17 @@ from pathlib import Path
 from typing import Iterator
 
 
+def reserve_analysis(conn: sqlite3.Connection, recording_id: str, provider: str) -> bool:
+    return (
+        conn.execute(
+            """UPDATE recordings SET analysis_status='queued', analysis_provider=?, analysis_error=NULL
+           WHERE id=? AND status='ready' AND analysis_status IN ('idle','failed')""",
+            (provider, recording_id),
+        ).rowcount
+        == 1
+    )
+
+
 class Database:
     def __init__(self, path: Path):
         self.path = path
@@ -23,6 +34,7 @@ class Database:
                 CREATE TABLE IF NOT EXISTS recordings (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, file_path TEXT NOT NULL,
                     status TEXT NOT NULL, error TEXT, language TEXT, duration REAL,
+                    analysis_status TEXT NOT NULL DEFAULT 'idle', analysis_provider TEXT, analysis_error TEXT,
                     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
                 );
                 CREATE TABLE IF NOT EXISTS segments (
@@ -45,12 +57,25 @@ class Database:
                     provenance TEXT NOT NULL, UNIQUE(claim_id,url)
                 );
             """)
+            conn.execute("BEGIN IMMEDIATE")
+            recording_columns = {row["name"] for row in conn.execute("PRAGMA table_info(recordings)")}
+            if "analysis_status" not in recording_columns:
+                conn.execute("ALTER TABLE recordings ADD COLUMN analysis_status TEXT NOT NULL DEFAULT 'idle'")
+            if "analysis_provider" not in recording_columns:
+                conn.execute("ALTER TABLE recordings ADD COLUMN analysis_provider TEXT")
+            if "analysis_error" not in recording_columns:
+                conn.execute("ALTER TABLE recordings ADD COLUMN analysis_error TEXT")
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(claims)")}
             if "claim_type" not in columns:
                 conn.execute("ALTER TABLE claims ADD COLUMN claim_type TEXT")
             conn.execute(
                 "UPDATE recordings SET status='failed', error=? WHERE status IN ('queued','transcribing')",
                 ("De server werd herstart. Upload de opname opnieuw.",),
+            )
+            conn.execute(
+                "UPDATE recordings SET analysis_status='failed', analysis_error=? "
+                "WHERE analysis_status IN ('queued','running')",
+                ("De analyse is onderbroken door een herstart. Probeer opnieuw.",),
             )
 
     def one(self, sql: str, params: tuple = ()) -> dict | None:

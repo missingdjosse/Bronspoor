@@ -4,6 +4,8 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, computed_field, field_validator
 
 ClaimType = Literal["statistical", "historical", "scientific", "other"]
+ClaimStatus = Literal["open", "investigating", "reviewed", "dismissed"]
+AnalysisProvider = Literal["ollama", "heuristic"]
 
 
 class InputModel(BaseModel):
@@ -21,12 +23,19 @@ class ClaimCreate(InputModel):
     quote: str = Field(min_length=1, max_length=10000)
 
 
-class ClaimEdit(InputModel):
+class ClaimContentEdit(InputModel):
     text: str = Field(min_length=1, max_length=10000)
     reason: str = Field(min_length=1, max_length=3000)
     query: str = Field(min_length=2, max_length=300)
     notes: str = Field(max_length=10000)
-    status: Literal["open", "investigating", "reviewed", "dismissed"]
+
+
+class ClaimStatusEdit(InputModel):
+    status: ClaimStatus
+
+
+class ClaimEdit(ClaimContentEdit, ClaimStatusEdit):
+    """The complete claim payload used by existing API clients."""
 
 
 class SearchRequest(InputModel):
@@ -135,6 +144,9 @@ class RecordingSummary(BaseModel):
 
 
 class RecordingView(RecordingSummary):
+    analysis_status: Literal["idle", "queued", "running", "completed", "failed"]
+    analysis_provider: AnalysisProvider | None
+    analysis_error: str | None
     segments: list[SegmentView]
     claims: list[ClaimView]
 
@@ -144,13 +156,6 @@ class HealthView(BaseModel):
     suggestion_provider: Literal["ollama", "heuristic"]
     ollama_model: str | None
     whisper_model: str
-
-
-class SuggestionResponse(BaseModel):
-    provider: Literal["ollama", "heuristic"]
-    recording: RecordingView
-    scope: str
-    added: int
 
 
 class SearchResponse(BaseModel):

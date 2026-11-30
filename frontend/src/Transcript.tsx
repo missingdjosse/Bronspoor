@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api, codePointOffset, time } from './api';
 import { Icon } from './Icon';
+import { claimOrigins } from './types';
 import type { Claim, Segment, Selection } from './types';
 
 export function Transcript({
@@ -26,6 +27,29 @@ export function Transcript({
   const [editing, setEditing] = useState<string | null>(null);
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!globalThis.CSS?.highlights || typeof Highlight === 'undefined') return;
+    // Paint saved ranges without replacing the text nodes of an in-progress selection.
+    const highlights = new Highlight();
+    for (const claim of claims) {
+      if (claim.anchor_stale) continue;
+      const node = document
+        .getElementById(`segment-${claim.segment_id}`)
+        ?.querySelector('.segment-text')?.firstChild;
+      if (!(node instanceof Text)) continue;
+      const characters = Array.from(node.data);
+      if (characters.slice(claim.start_char, claim.end_char).join('') !== claim.quote) continue;
+      const start = characters.slice(0, claim.start_char).join('').length;
+      const range = document.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, start + claim.quote.length);
+      highlights.add(range);
+    }
+    CSS.highlights.set('transcript-claims', highlights);
+    return () => {
+      CSS.highlights.delete('transcript-claims');
+    };
+  }, [claims, segments, editing]);
   function capture(segment: Segment, element: HTMLElement) {
     const selected = window.getSelection();
     if (!selected || selected.rangeCount === 0 || selected.isCollapsed) {
@@ -67,7 +91,8 @@ export function Transcript({
           <article
             id={`segment-${segment.id}`}
             key={segment.id}
-            className={`segment ${activeSegment === segment.id ? 'selected' : ''}`}
+            tabIndex={-1}
+            className={`segment${linked.some((claim) => !claim.anchor_stale) ? ' has-claims' : ''}${activeSegment === segment.id ? ' selected' : ''}`}
           >
             <button
               className="timestamp"
@@ -157,11 +182,7 @@ export function Transcript({
                         <Icon name="bookmark" size={12} />
                         Claim {claims.indexOf(claim) + 1}
                         {' · '}
-                        {claim.origin === 'manual'
-                          ? 'Handmatig'
-                          : claim.origin === 'ollama'
-                            ? 'AI'
-                            : 'Regel'}
+                        {claimOrigins[claim.origin]}
                       </button>
                     ))}
                     <button

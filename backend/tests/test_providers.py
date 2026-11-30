@@ -133,6 +133,8 @@ def test_ollama_copies_selected_segment_and_rejects_unknown_segments_and_sources
 
         async def post(self, url, json):
             assert json["format"]["type"] == "object"
+            prompt = json["messages"][0]["content"]
+            assert "een concrete verificatiestap" in prompt and "vergelijkingsbasis" in prompt
             return httpx.Response(
                 200,
                 json={"message": {"content": __import__("json").dumps(payload)}},

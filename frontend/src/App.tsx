@@ -4,7 +4,15 @@ import { ClaimCard } from './ClaimCard';
 import { Icon } from './Icon';
 import { Recorder } from './Recorder';
 import { Transcript } from './Transcript';
-import type { Health, RecordingDetail, RecordingSummary, Selection } from './types';
+import { claimOrigins, claimStatuses } from './types';
+import type {
+  Claim,
+  ClaimStatus,
+  Health,
+  RecordingDetail,
+  RecordingSummary,
+  Selection,
+} from './types';
 
 const statusLabels = {
   queued: 'In de wachtrij',
@@ -13,6 +21,13 @@ const statusLabels = {
   failed: 'Transcriptie mislukt',
 };
 const languageNames = new Intl.DisplayNames(['nl-BE'], { type: 'language' });
+const filters = [
+  ['all', 'Alle claims'],
+  ['open', 'Open onderzoek'],
+  ['reviewed', 'Afgerond'],
+  ['dismissed', 'Terzijde gelegd'],
+] as const;
+
 export default function App() {
   const [recordings, setRecordings] = useState<RecordingSummary[]>([]);
   const [current, setCurrent] = useState<RecordingDetail | null>(null);
@@ -20,23 +35,36 @@ export default function App() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [uploading, setUploading] = useState(false);
-  const [suggesting, setSuggesting] = useState(false);
+  const [suggestingFor, setSuggestingFor] = useState<string | null>(null);
+  const [newRecording, setNewRecording] = useState<string | null>(null);
+  const [newClaims, setNewClaims] = useState<string[]>([]);
+  const [pendingStatuses, setPendingStatuses] = useState<Partial<Record<string, ClaimStatus>>>({});
   const [activeClaim, setActiveClaim] = useState<string | null>(null);
-  const [filter, setFilter] = useState('all');
+  const [filter, setFilter] = useState<(typeof filters)[number][0]>('all');
+  const [mobilePanel, setMobilePanel] = useState<'transcript' | 'intelligence'>('transcript');
   const [deleteConfirm, setDeleteConfirm] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const player = useRef<HTMLAudioElement>(null);
   const currentId = useRef<string | null>(null);
   const loadSequence = useRef(0);
-  currentId.current = current?.id ?? null;
+  const readSequence = useRef(0);
+  const selectionSequence = useRef(0);
+  const statusRequests = useRef(new Set<string>());
 
   const fail = useCallback((message: string) => setError(message), []);
-  const refresh = useCallback(async () => {
-    const id = currentId.current;
-    if (!id) return;
-    const result = await api<RecordingDetail>(`/recordings/${id}`);
-    if (currentId.current === id) setCurrent(result);
-  }, []);
+  const isCurrent = useCallback(
+    (id: string, view: number) => currentId.current === id && loadSequence.current === view,
+    [],
+  );
+  const refresh = useCallback(
+    async (id: string, view: number) => {
+      if (!isCurrent(id, view)) return;
+      const sequence = ++readSequence.current;
+      const result = await api<RecordingDetail>(`/recordings/${id}`);
+      if (isCurrent(id, view) && sequence === readSequence.current) setCurrent(result);
+    },
+    [isCurrent],
+  );
   const loadList = useCallback(async () => {
     setRecordings(await api<RecordingSummary[]>('/recordings'));
   }, []);
@@ -46,13 +74,18 @@ export default function App() {
       try {
         const result = await api<RecordingDetail>(`/recordings/${id}`);
         if (sequence !== loadSequence.current) return;
+        currentId.current = id;
         setCurrent(result);
+        setNewRecording(null);
+        setNewClaims([]);
         setActiveClaim(null);
         setNotice('');
         setDeleteConfirm(false);
         setFilter('all');
+        setMobilePanel('transcript');
       } catch (err) {
-        fail(err instanceof Error ? err.message : 'Laden mislukt.');
+        if (sequence === loadSequence.current)
+          fail(err instanceof Error ? err.message : 'Laden mislukt.');
       }
     },
     [fail],
@@ -77,22 +110,71 @@ export default function App() {
     };
   }, [open, fail]);
   const processing = current?.status === 'queued' || current?.status === 'transcribing';
+  const analyzing = current?.analysis_status === 'queued' || current?.analysis_status === 'running';
+  const recordId = current?.id;
+  const view = loadSequence.current;
   useEffect(() => {
-    if (!processing) return;
+    if (!recordId || (!processing && !analyzing)) return;
     let cancelled = false;
-    const timer = window.setInterval(() => {
-      if (!cancelled)
-        void refresh()
-          .then(loadList)
-          .catch((err) => {
-            if (!cancelled) fail(err instanceof Error ? err.message : 'Status ophalen mislukt.');
-          });
-    }, 1800);
+    let timer: number;
+    async function poll() {
+      if (!recordId || !isCurrent(recordId, view)) return;
+      try {
+        await refresh(recordId, view);
+        if (processing && !cancelled && isCurrent(recordId, view)) await loadList();
+      } catch (err) {
+        if (!cancelled && isCurrent(recordId, view))
+          fail(err instanceof Error ? err.message : 'Status ophalen mislukt.');
+      }
+      if (!cancelled) timer = window.setTimeout(() => void poll(), 1200);
+    }
+    timer = window.setTimeout(() => void poll(), 1200);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
     };
-  }, [processing, refresh, loadList, fail]);
+  }, [recordId, view, processing, analyzing, refresh, loadList, fail, isCurrent]);
+
+  const refreshView = async () => {
+    if (recordId) await refresh(recordId, view);
+  };
+  const failView = (message: string) => {
+    if (recordId && isCurrent(recordId, view)) fail(message);
+  };
+  async function changeClaimStatus(claimId: string, status: ClaimStatus) {
+    if (!recordId || !isCurrent(recordId, view) || statusRequests.current.has(claimId)) return;
+    statusRequests.current.add(claimId);
+    setPendingStatuses((previous) => ({ ...previous, [claimId]: status }));
+    try {
+      const saved = await api<{ status: ClaimStatus }>(`/claims/${claimId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      });
+      if (isCurrent(recordId, view)) {
+        // Ignore detail requests that began before the PATCH finished.
+        ++readSequence.current;
+        setCurrent((previous) =>
+          previous?.id === recordId
+            ? {
+                ...previous,
+                claims: previous.claims.map((claim) =>
+                  claim.id === claimId ? { ...claim, status: saved.status } : claim,
+                ),
+              }
+            : previous,
+        );
+        void refresh(recordId, view).catch(() => failView('Status opgeslagen. Verversen mislukt.'));
+      } else if (currentId.current === recordId) {
+        const activeView = loadSequence.current;
+        await refresh(recordId, activeView).catch(() => {
+          if (isCurrent(recordId, activeView)) fail('Status opgeslagen. Verversen mislukt.');
+        });
+      }
+    } finally {
+      statusRequests.current.delete(claimId);
+      setPendingStatuses((previous) => ({ ...previous, [claimId]: undefined }));
+    }
+  }
 
   async function upload(file: File) {
     if (file.size > 100 * 1024 * 1024) {
@@ -107,10 +189,14 @@ export default function App() {
       form.append('file', file);
       const result = await api<RecordingDetail>('/recordings', { method: 'POST', body: form });
       ++loadSequence.current;
+      currentId.current = result.id;
       setCurrent(result);
+      setNewRecording(result.id);
+      setNewClaims([]);
       setActiveClaim(null);
       setDeleteConfirm(false);
       setFilter('all');
+      setMobilePanel('transcript');
       await loadList();
     } catch (err) {
       fail(err instanceof Error ? err.message : 'Upload mislukt.');
@@ -118,111 +204,136 @@ export default function App() {
       setUploading(false);
     }
   }
+  function reveal(targetId: string, id: string, revision: number, selection: number) {
+    window.requestAnimationFrame(() => {
+      if (!isCurrent(id, revision) || selection !== selectionSequence.current) return;
+      const element = document.getElementById(targetId);
+      element?.scrollIntoView?.({ block: 'nearest' });
+      element?.focus({ preventScroll: true });
+    });
+  }
   async function mark(selection: Selection) {
-    if (!current) return;
+    if (!current || !isCurrent(current.id, view)) return;
     const id = current.id;
+    const selectionRequest = ++selectionSequence.current;
     try {
       const result = await api<RecordingDetail>(`/recordings/${id}/claims`, {
         method: 'POST',
         body: JSON.stringify(selection),
       });
-      if (currentId.current === id) {
-        setCurrent(result);
-        setActiveClaim(
-          result.claims.find(
-            (c) =>
-              c.segment_id === selection.segment_id &&
-              c.start_char === selection.start_char &&
-              c.quote === selection.quote,
-          )?.id ?? null,
-        );
-        setFilter('all');
+      if (!isCurrent(id, view)) return;
+      const linked = result.claims.find(
+        (claim) =>
+          claim.segment_id === selection.segment_id &&
+          claim.start_char === selection.start_char &&
+          claim.end_char === selection.end_char &&
+          claim.quote === selection.quote,
+      );
+      await refresh(id, view);
+      if (!linked || !isCurrent(id, view)) return;
+      if (linked.origin !== 'manual') {
+        setNotice('Deze passage is al aan een voorstel gekoppeld.');
+      } else if (!current.claims.some((claim) => claim.id === linked.id)) {
+        setNewClaims((previous) => [...previous, linked.id]);
       }
+      if (selectionRequest !== selectionSequence.current) return;
+      setActiveClaim(linked.id);
+      setFilter('all');
+      setMobilePanel('intelligence');
+      reveal(`claim-row-${linked.id}`, id, view, selectionRequest);
     } catch (err) {
-      fail(err instanceof Error ? err.message : 'Markeren mislukt.');
+      if (isCurrent(id, view)) fail(err instanceof Error ? err.message : 'Markeren mislukt.');
     }
   }
-  const activeSegment = current?.claims.find((c) => c.id === activeClaim)?.segment_id ?? null;
-  function selectClaim(id: string) {
+  function showClaim(id: string) {
+    if (!recordId || !isCurrent(recordId, view)) return;
     setActiveClaim(id);
-    setFilter('all');
-    const claim = current?.claims.find((c) => c.id === id);
-    if (claim)
-      document
-        .getElementById(`segment-${claim.segment_id}`)
-        ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    window.setTimeout(
-      () =>
-        document
-          .getElementById(`claim-${id}`)
-          ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }),
-      0,
-    );
+    setMobilePanel('intelligence');
+    if (!visibleClaims.some((claim) => claim.id === id)) setFilter('all');
+    reveal(`claim-row-${id}`, recordId, view, ++selectionSequence.current);
   }
-  const visibleClaims =
-    current?.claims.filter(
-      (c) =>
-        filter === 'all' ||
-        (filter === 'open'
-          ? c.status === 'open' || c.status === 'investigating'
-          : c.status === filter),
-    ) ?? [];
-  const sourcesCount =
-    current?.claims.reduce((total, claim) => total + claim.sources.length, 0) ?? 0;
+  function showPassage(claimId: string, segmentId: string) {
+    if (!recordId || !isCurrent(recordId, view)) return;
+    setActiveClaim(claimId);
+    setMobilePanel('transcript');
+    reveal(`segment-${segmentId}`, recordId, view, ++selectionSequence.current);
+  }
+  async function requestAnalysis() {
+    if (!recordId || !isCurrent(recordId, view)) return;
+    setSuggestingFor(recordId);
+    try {
+      await api(`/recordings/${recordId}/suggest`, { method: 'POST' });
+      await refresh(recordId, view);
+    } catch (err) {
+      failView(err instanceof Error ? err.message : 'Analyse starten mislukt.');
+    } finally {
+      setSuggestingFor((previous) => (previous === recordId ? null : previous));
+    }
+  }
+  const claims = current?.claims ?? [];
+  const visibleClaims = claims.filter(
+    (c) =>
+      filter === 'all' ||
+      (filter === 'open'
+        ? c.status === 'open' || c.status === 'investigating'
+        : c.status === filter),
+  );
+  const selectedClaim = visibleClaims.find((claim) => claim.id === activeClaim) ?? visibleClaims[0];
+  const originCounts = claims.reduce<Record<Claim['origin'], number>>(
+    (counts, claim) => {
+      counts[claim.origin]++;
+      return counts;
+    },
+    { ollama: 0, manual: 0, heuristic: 0 },
+  );
+  const segmentsById = new Map(current?.segments.map((segment) => [segment.id, segment]));
+  function timestamp(claim: Claim) {
+    const segment = segmentsById.get(claim.segment_id);
+    return segment ? time(segment.start) : '—';
+  }
+  const hasSuggestions = current?.claims.some((claim) => claim.origin !== 'manual');
+  const canStartAnalysis =
+    current?.status === 'ready' &&
+    (current.analysis_status === 'failed' ||
+      (current.analysis_status === 'idle' && !hasSuggestions));
+
   return (
     <>
       <header className="site-header">
-        <a href="/" className="brand" aria-label="Bronspoor startpagina">
-          <span className="brand-symbol">
-            <span />
-            <span />
-            <span />
-          </span>
-          bronspoor<span className="beta">PROTOTYPE</span>
-        </a>
-        <div className="header-right">
-          <span className="local-indicator" />
-          Lokale werkruimte
-          <span className="header-divider" />
-          <span>Voor de journalist. Door de journalist.</span>
+        <h1 className="brand">
+          <a href="/" aria-label="Bronspoor startpagina">
+            Bronspoor
+          </a>
+        </h1>
+        <div className="workspace-tools">
+          {recordings.length > 0 && (
+            <select
+              aria-label="Kies opname"
+              value={current?.id ?? ''}
+              onChange={(event) => void open(event.target.value)}
+              disabled={uploading}
+            >
+              <option value="" disabled>
+                Kies een opname
+              </option>
+              {recordings.map((recording) => (
+                <option key={recording.id} value={recording.id}>
+                  {recording.name}
+                </option>
+              ))}
+            </select>
+          )}
+          {current?.status === 'ready' && (
+            <a className="text-button" href={`/api/recordings/${current.id}/export`} download>
+              <Icon name="download" size={16} /> Exporteer
+            </a>
+          )}
         </div>
-      </header>
-      <main>
-        <section className="intro">
-          <div>
-            <div className="eyebrow">
-              <span />
-              VAN AUDIO NAAR INZICHT
-            </div>
-            <h1>
-              Elk verhaal begint
-              <br />
-              met een <em>goed spoor.</em>
-            </h1>
-            <p>
-              Luister aandachtig. Markeer wat ertoe doet.
-              <br />
-              Onderzoek de feiten, met de regie in eigen handen.
-            </p>
-          </div>
-        </section>
-        <section className="import-bar" aria-label="Audio toevoegen">
-          <div className="import-info">
-            <span className="icon-box">
-              <Icon name="upload" size={22} />
-            </span>
-            <div>
-              <h2>Begin met je audio</h2>
-              <p>WAV, MP3, M4A, MP4, OGG, WebM of FLAC · max. 100 MB / 30 min.</p>
-            </div>
-          </div>
-          <div className="button-row">
-            <Recorder onFile={(file) => void upload(file)} disabled={uploading} onError={fail} />
-            <button className="button" disabled={uploading} onClick={() => input.current?.click()}>
-              <Icon name="plus" />
-              {uploading ? 'Audio uploaden…' : 'Audio uploaden'}
-            </button>
-          </div>
+        <div className="button-row header-actions">
+          <Recorder onFile={(file) => void upload(file)} disabled={uploading} onError={fail} />
+          <button className="button" disabled={uploading} onClick={() => input.current?.click()}>
+            <Icon name="upload" /> {uploading ? 'Audio uploaden…' : 'Audio uploaden'}
+          </button>
           <input
             ref={input}
             type="file"
@@ -235,7 +346,9 @@ export default function App() {
               event.target.value = '';
             }}
           />
-        </section>
+        </div>
+      </header>
+      <main className="app-main">
         {error && (
           <div role="alert" className="notice error">
             <span>{error}</span>
@@ -261,38 +374,7 @@ export default function App() {
           </div>
         )}
         <section className="workspace" aria-label="Journalistieke werkruimte">
-          <div className="workspace-top">
-            <div className="workspace-label">
-              <span className="live-dot" />
-              WERKRUIMTE
-            </div>
-            <div className="workspace-tools">
-              {recordings.length > 0 && (
-                <select
-                  aria-label="Kies opname"
-                  value={current?.id ?? ''}
-                  onChange={(event) => void open(event.target.value)}
-                  disabled={uploading || suggesting}
-                >
-                  <option value="" disabled>
-                    Kies een opname
-                  </option>
-                  {recordings.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {r.name}
-                    </option>
-                  ))}
-                </select>
-              )}
-              {current?.status === 'ready' && (
-                <a className="text-button" href={`/api/recordings/${current.id}/export`} download>
-                  <Icon name="download" size={16} />
-                  Exporteer
-                </a>
-              )}
-            </div>
-          </div>
-          {current && (
+          {current ? (
             <div className="audio-strip">
               <div className="audio-label">
                 <Icon name="headphones" />
@@ -322,6 +404,12 @@ export default function App() {
                 </button>
               )}
             </div>
+          ) : (
+            <div className="audio-strip audio-empty">
+              <Icon name="headphones" />
+              <span>Neem audio op of upload een bestand om een transcript te maken.</span>
+              <small>WAV, MP3, M4A, MP4, OGG, WebM of FLAC · max. 100 MB / 30 min.</small>
+            </div>
           )}
           {deleteConfirm && current && (
             <div className="notice warning">
@@ -335,8 +423,12 @@ export default function App() {
                   onClick={async () => {
                     try {
                       await api(`/recordings/${current.id}`, { method: 'DELETE' });
+                      if (!isCurrent(current.id, view)) return;
+                      ++loadSequence.current;
+                      currentId.current = null;
                       setCurrent(null);
                       setDeleteConfirm(false);
+                      setMobilePanel('transcript');
                       await loadList();
                     } catch (err) {
                       fail(err instanceof Error ? err.message : 'Verwijderen mislukt.');
@@ -351,43 +443,49 @@ export default function App() {
               </div>
             </div>
           )}
-          {processing && (
-            <div className="processing" role="status">
-              <span className="spinner" />
-              <div>
-                <strong>{statusLabels[current.status]}…</strong>
-                <p>
-                  De eerste keer wordt het Whisper-model gedownload. Je kunt deze pagina later
-                  opnieuw openen.
-                </p>
-              </div>
-            </div>
-          )}
           {current?.status === 'failed' && (
-            <div className="notice error" role="alert">
+            <p className="notice error" role="alert">
               {current.error}
-            </div>
+            </p>
           )}
-          <div className="split-view">
-            <section className="transcript-panel" aria-labelledby="transcript-heading">
+          <div className="mobile-panels" role="group" aria-label="Werkruimte kiezen">
+            {(['transcript', 'intelligence'] as const).map((panel) => (
+              <button
+                type="button"
+                key={panel}
+                aria-pressed={mobilePanel === panel}
+                aria-controls={`${panel}-panel`}
+                onClick={() => {
+                  ++selectionSequence.current;
+                  setMobilePanel(panel);
+                }}
+              >
+                {panel === 'transcript' ? 'Transcript' : 'Intelligence'}
+              </button>
+            ))}
+          </div>
+          <div className="split-view" data-mobile-panel={mobilePanel}>
+            <section
+              id="transcript-panel"
+              className="transcript-panel"
+              aria-labelledby="transcript-heading"
+            >
               <div className="panel-header">
-                <div>
-                  <span className="step">01</span>
-                  <h2 id="transcript-heading">Het transcript</h2>
-                  {current?.segments.length ? (
-                    <span className="count">{current.segments.length} passages</span>
-                  ) : null}
-                </div>
-                <span className="panel-meta">
-                  {current?.status === 'ready' ? 'Bewerkbaar' : 'Jouw startpunt'}
-                </span>
+                <h2 id="transcript-heading">Transcript</h2>
+                {!!current?.segments.length && (
+                  <span className="panel-meta">
+                    {current.segments.length}{' '}
+                    {current.segments.length === 1 ? 'passage' : 'passages'}
+                  </span>
+                )}
               </div>
               {current?.segments.length ? (
                 <Transcript
+                  key={current.id}
                   segments={current.segments}
-                  claims={current.claims}
-                  activeSegment={activeSegment}
-                  onSelect={selectClaim}
+                  claims={claims}
+                  activeSegment={selectedClaim?.segment_id ?? null}
+                  onSelect={showClaim}
                   onSeek={(seconds) => {
                     if (player.current) {
                       player.current.currentTime = seconds;
@@ -397,169 +495,178 @@ export default function App() {
                     }
                   }}
                   onMark={mark}
-                  refresh={refresh}
-                  onError={fail}
+                  refresh={refreshView}
+                  onError={failView}
                 />
               ) : (
-                <div className="empty-state transcript-empty">
-                  <div className="waveform" aria-hidden="true">
-                    {[13, 27, 40, 23, 58, 74, 45, 91, 63, 36, 71, 51, 28, 43, 19, 30, 12].map(
-                      (height, index) => (
-                        <span key={index} style={{ height }} />
-                      ),
-                    )}
-                  </div>
-                  <span className="empty-kicker">EERST EVEN LUISTEREN</span>
-                  <h3>Geef je verhaal een stem.</h3>
+                <div
+                  className="empty-state transcript-empty"
+                  role={processing ? 'status' : undefined}
+                >
+                  {processing && <span className="spinner" aria-hidden="true" />}
+                  <h3>{processing ? statusLabels[current.status] : 'Geen transcript'}</h3>
                   <p>
-                    Upload een interview of neem een gesprek op.
-                    <br />
-                    Je transcript verschijnt hier, met tijdstempels.
+                    {processing
+                      ? 'Het transcript verschijnt hier zodra de verwerking klaar is.'
+                      : current
+                        ? 'Upload of neem opnieuw audio op.'
+                        : 'Na transcriptie kun je hier passages bewerken en markeren.'}
                   </p>
-                  <div className="privacy-note">
-                    <Icon name="check" size={14} />
-                    Transcriptie draait lokaal op je computer
-                  </div>
                 </div>
               )}
             </section>
-            <section className="claims-panel" aria-labelledby="claims-heading">
-              <div className="panel-header">
-                <div>
-                  <span className="step">02</span>
-                  <h2 id="claims-heading">Claims & bronnen</h2>
-                  <span className="count">{current?.claims.length ?? 0}</span>
+            <section
+              id="intelligence-panel"
+              className="claims-panel"
+              aria-labelledby="claims-heading"
+            >
+              <div className="panel-header intelligence-header">
+                <div className="heading-line">
+                  <h2 id="claims-heading">Intelligence</h2>
+                  <span className="panel-meta">Factchecklijst</span>
+                </div>
+                <p>
+                  AI selecteert uitspraken voor controle. Jij onderzoekt de bronnen en beoordeelt de
+                  claim.
+                </p>
+                <div className="origin-counts" aria-label="Herkomst controlepunten">
+                  <span>
+                    <strong>{originCounts.ollama}</strong> door AI geselecteerd
+                  </span>
+                  <span>
+                    <strong>{originCounts.manual}</strong> handmatig gemarkeerd
+                  </span>
+                  <span>
+                    <strong>{originCounts.heuristic}</strong> via herkenningsregels
+                  </span>
                 </div>
               </div>
               <div className="claims-toolbar">
                 <div className="filters" role="group" aria-label="Claims filteren">
-                  {[
-                    ['all', 'Alles'],
-                    ['open', 'Te onderzoeken'],
-                    ['reviewed', 'Nagekeken'],
-                  ].map(([key, label]) => (
+                  {filters.map(([key, label]) => (
                     <button
+                      type="button"
                       key={key}
-                      className={filter === key ? 'filter active' : 'filter'}
-                      onClick={() => setFilter(key)}
+                      aria-pressed={filter === key}
+                      onClick={() => {
+                        ++selectionSequence.current;
+                        setFilter(key);
+                      }}
                     >
                       {label}
                     </button>
                   ))}
                 </div>
-                <button
-                  className="suggest-button"
-                  disabled={current?.status !== 'ready' || suggesting}
-                  onClick={async () => {
-                    if (!current) return;
-                    const id = current.id;
-                    setSuggesting(true);
-                    setError('');
-                    try {
-                      const result = await api<{
-                        recording: RecordingDetail;
-                        scope: string;
-                        added: number;
-                      }>(`/recordings/${id}/suggest`, { method: 'POST' });
-                      if (currentId.current === id) {
-                        setCurrent(result.recording);
-                        const summary =
-                          result.added === 0
-                            ? 'Geen nieuwe geschikte suggesties gevonden.'
-                            : result.added === 1
-                              ? '1 nieuwe suggestie toegevoegd.'
-                              : `${result.added} nieuwe suggesties toegevoegd.`;
-                        setNotice(`${summary} ${result.scope}`);
-                      }
-                    } catch (err) {
-                      fail(err instanceof Error ? err.message : 'Suggesties mislukt.');
-                    } finally {
-                      setSuggesting(false);
-                    }
-                  }}
-                >
-                  <Icon name="spark" size={15} />
-                  {suggesting
-                    ? 'Analyseren…'
-                    : health?.suggestion_provider === 'ollama'
-                      ? 'AI-suggesties'
-                      : 'Suggesties via regels'}
-                </button>
+                <span className="filter-count">
+                  {visibleClaims.length} van {claims.length}
+                </span>
               </div>
-              <div className="claims-body">
-                {visibleClaims.length ? (
-                  visibleClaims.map((claim) => (
-                    <ClaimCard
-                      key={claim.id}
-                      claim={claim}
-                      index={current?.claims.indexOf(claim) ?? 0}
-                      active={claim.id === activeClaim}
-                      onSelect={() => selectClaim(claim.id)}
-                      refresh={refresh}
-                      onError={fail}
-                    />
-                  ))
-                ) : (
-                  <div className="empty-state claims-empty">
-                    <span className="empty-icon">
-                      <Icon name="search" size={28} />
-                    </span>
-                    <span className="empty-kicker">VOLG HET SPOOR</span>
-                    <h3>
-                      {current?.claims.length
-                        ? 'Geen claims in dit filter.'
-                        : 'Van uitspraak naar onderzoek.'}
-                    </h3>
-                    <p>
-                      Markeer een passage in het transcript of vraag
-                      <br />
-                      suggesties op. Zoek daarna echte bronnen
-                      <br />
-                      en leg je eigen bevindingen vast.
+              {(canStartAnalysis ||
+                analyzing ||
+                current?.analysis_status === 'failed' ||
+                (current?.analysis_status === 'completed' && !hasSuggestions)) && (
+                <div className="analysis-state">
+                  {analyzing && (
+                    <p className="analysis-note" role="status">
+                      <span className="spinner" aria-hidden="true" />
+                      {current.analysis_status === 'queued'
+                        ? 'Analyse staat in de wachtrij…'
+                        : current.analysis_provider === 'ollama'
+                          ? 'AI analyseert het transcript…'
+                          : 'Herkenningsregels worden toegepast…'}
                     </p>
-                    <div className="empty-steps">
-                      <span>Markeer</span>
-                      <i>→</i>
-                      <span>Onderzoek</span>
-                      <i>→</i>
-                      <span>Beoordeel</span>
-                    </div>
-                  </div>
-                )}
-              </div>
-              <div className="editorial-note">
-                <p>
-                  Suggesties en bronnen helpen je bij het onderzoek. Jij beoordeelt de claim en de
-                  relevantie van elke bron.
-                </p>
+                  )}
+                  {current?.analysis_status === 'failed' && (
+                    <p className="analysis-note warning" role="alert">
+                      Analyse mislukt. {current.analysis_error}
+                    </p>
+                  )}
+                  {current?.analysis_status === 'completed' && !hasSuggestions && (
+                    <p className="analysis-note" role="status">
+                      Geen voorstellen gevonden
+                    </p>
+                  )}
+                  {canStartAnalysis && (
+                    <button
+                      type="button"
+                      className="button secondary small"
+                      disabled={suggestingFor === recordId}
+                      onClick={() => void requestAnalysis()}
+                    >
+                      {current.analysis_status === 'failed'
+                        ? 'Opnieuw proberen'
+                        : 'Analyse starten'}
+                    </button>
+                  )}
+                </div>
+              )}
+              {visibleClaims.length > 0 ? (
+                <ul className="claim-list" aria-label="Controlepunten">
+                  {visibleClaims.map((claim) => (
+                    <li key={claim.id}>
+                      <button
+                        type="button"
+                        id={`claim-row-${claim.id}`}
+                        className="claim-row"
+                        aria-pressed={claim.id === selectedClaim?.id}
+                        aria-controls={`claim-${claim.id}`}
+                        onClick={() => showClaim(claim.id)}
+                      >
+                        <span className="claim-row-quote">{claim.quote}</span>
+                        <span className="claim-row-meta">
+                          <span>{claimOrigins[claim.origin]}</span>
+                          <span>{timestamp(claim)}</span>
+                          <span>{claimStatuses[claim.status]}</span>
+                          <span>
+                            {claim.sources.length} {claim.sources.length === 1 ? 'bron' : 'bronnen'}
+                          </span>
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <div className="empty-state claims-empty">
+                  <h3>{claims.length ? 'Geen claims in dit filter' : 'Nog geen claims'}</h3>
+                  <p>
+                    {claims.length
+                      ? 'Kies Alle claims om het volledige overzicht te zien.'
+                      : current?.status === 'ready'
+                        ? 'Markeer tekst in het transcript om een controlepunt toe te voegen.'
+                        : 'Controlepunten verschijnen na transcriptie en analyse.'}
+                  </p>
+                </div>
+              )}
+              <div className="claims-body">
+                {claims.map((claim, index) => (
+                  <ClaimCard
+                    key={claim.id}
+                    claim={claim}
+                    index={index}
+                    timestamp={timestamp(claim)}
+                    hidden={claim.id !== selectedClaim?.id}
+                    newInView={newRecording === recordId || newClaims.includes(claim.id)}
+                    pendingStatus={pendingStatuses[claim.id]}
+                    onShowPassage={() => showPassage(claim.id, claim.segment_id)}
+                    onChangeStatus={changeClaimStatus}
+                    refresh={refreshView}
+                    onError={failView}
+                  />
+                ))}
               </div>
             </section>
           </div>
-          <div className="workspace-footer">
+          <footer className="workspace-footer">
+            <span>Audio en transcript worden lokaal opgeslagen.</span>
             <span>
-              <span className="local-indicator" />
-              {current
-                ? 'Wijzigingen worden na opslaan lokaal bewaard'
-                : 'Audio en transcript blijven lokaal'}
-            </span>
-            <span>
-              {current?.claims.length ?? 0} claims<span className="footer-dot">·</span>
-              {sourcesCount} bronnen<span className="footer-dot">·</span>
               {health?.suggestion_provider === 'ollama'
                 ? `Ollama · ${health.ollama_model}`
-                : 'Suggesties via herkenningsregels'}
+                : health
+                  ? 'Suggesties via herkenningsregels'
+                  : ''}
             </span>
-          </div>
+          </footer>
         </section>
-        <footer className="page-footer">
-          <span>
-            BRONSPOOR <span>/</span> MEER CONTEXT. STERKERE VERHALEN.
-          </span>
-          <p>
-            Bronzoeken deelt je zoekterm met Wikipedia en Crossref.{' '}
-            <strong>Jij beslist wat je opzoekt.</strong>
-          </p>
-        </footer>
       </main>
     </>
   );

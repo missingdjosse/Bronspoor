@@ -102,6 +102,7 @@ export function Recorder({
   }
   return (
     <button
+      type="button"
       className={recording ? 'button recording' : 'button secondary'}
       disabled={(disabled && !recording) || starting}
       onClick={() => (recording ? recorder.current?.stop() : void start())}

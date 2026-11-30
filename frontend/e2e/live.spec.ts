@@ -1,109 +1,201 @@
-import { test, expect } from '@playwright/test';
+import { apiPath, test, expect } from './backend';
 import path from 'node:path';
+import { readFile } from 'node:fs/promises';
+import type { RecordingDetail } from '../src/types';
 
-// Opt-in live test: requires the two running servers and the generated WAV fixture.
-test('real audio → Whisper → selected claim → live sources → edits → persistence', async ({
+test('Whisper → automatic suggestions → linked passages and live sources → persistence', async ({
   page,
 }) => {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
+  const config = await (await page.request.get(apiPath('/api/health'))).json();
   await page.goto('/');
-  await expect(page.getByRole('heading', { name: /Elk verhaal begint/ })).toBeVisible();
   const uploaded = page.waitForResponse(
     (response) => response.url().endsWith('/api/recordings') && response.status() === 202,
   );
-  await page
-    .getByLabel('Audiobestand kiezen')
-    .setInputFiles(path.resolve('../artifacts/synthetisch-interview-nl.wav'));
+  await page.getByLabel('Audiobestand kiezen').setInputFiles({
+    name: 'synthetisch-interview-nl.wav',
+    mimeType: 'audio/wav',
+    buffer: await readFile(path.resolve('../artifacts/synthetisch-interview-nl.wav')),
+  });
   const { id } = await (await uploaded).json();
+  const load = async (): Promise<RecordingDetail> =>
+    (await page.request.get(apiPath('/api/recordings/' + id))).json();
   await expect(page.getByLabel('Kies opname')).toHaveValue(id);
   await expect(page.getByText(/Transcript gereed/)).toBeVisible({ timeout: 180_000 });
   await expect(page.getByText(/Taal: Nederlands/)).toBeVisible();
+
   const segment = page.locator('.segment-text').filter({ hasText: /water/i }).first();
   await expect(segment).toBeVisible();
-  const passageId = await segment.evaluate((element) => element.closest('article')!.id);
-  const passage = page.locator(`#${passageId}`);
-  const corrected = 'Bij standaardluchtdruk kookt water bij 100 graden Celsius.';
-  await passage.getByRole('button', { name: 'Bewerken', exact: true }).click();
-  await passage.getByLabel('Passage bewerken').fill(corrected);
-  await passage.getByRole('button', { name: 'Opslaan', exact: true }).click();
-  await expect(segment).toHaveText(corrected);
-  // Use real mouse input across the substring, as a journalist would.
+  const passage = page.locator(
+    '#' + (await segment.evaluate((element) => element.closest('article')!.id)),
+  );
   await segment.scrollIntoViewIfNeeded();
   const points = await segment.evaluate((element) => {
-    const text = element.firstChild!;
+    const nodes = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    let text = nodes.nextNode();
+    while (text && !text.textContent!.toLowerCase().includes('water')) text = nodes.nextNode();
+    if (!text) throw new Error('Water ontbreekt in de passage.');
     const start = text.textContent!.toLowerCase().indexOf('water');
     const range = document.createRange();
     range.setStart(text, start);
-    range.setEnd(text, text.textContent!.length);
-    const rects = range.getClientRects();
-    const first = rects[0];
-    const last = rects[rects.length - 1];
-    return {
-      start: { x: first.left, y: first.top + first.height / 2 },
-      end: { x: last.right, y: last.top + last.height / 2 },
-    };
+    range.setEnd(text, start + 5);
+    const rect = range.getBoundingClientRect();
+    return { left: rect.left, right: rect.right + 1, y: rect.top + rect.height / 2 };
   });
-  await page.mouse.move(points.start.x, points.start.y);
+  await page.mouse.move(points.left, points.y);
   await page.mouse.down();
-  await page.mouse.move(points.end.x, points.end.y, { steps: 12 });
+  await page.mouse.move(points.right, points.y, { steps: 12 });
   await page.mouse.up();
   await page.getByRole('button', { name: 'Markeer claim' }).click();
-  await expect(page.getByText('Eigen selectie')).toBeVisible();
-  const suggestions = page.getByRole('button', { name: /AI-suggesties|Suggesties via regels/ });
-  const usesAI = (await suggestions.innerText()).includes('AI-suggesties');
-  await suggestions.click();
-  await expect(suggestions).toBeEnabled({
-    timeout: 130_000,
-  });
-  if (usesAI) {
-    const aiClaim = page
-      .locator('.claim-card')
-      .filter({ hasText: 'AI-suggestie' })
-      .filter({
-        has: page.locator('.claim-text', { hasText: /water/i }),
-      })
-      .first();
-    await expect(
-      aiClaim.getByText(/^Type: (Statistisch|Historisch|Wetenschappelijk|Overig feitelijk)$/),
-    ).toBeVisible();
-    await aiClaim.getByText('Oorspronkelijke passage').click();
-    await expect(aiClaim.locator('blockquote')).toHaveText(corrected);
+  const card = page
+    .locator('.claim-card')
+    .filter({ has: page.getByText('Handmatig gemarkeerd', { exact: true }) })
+    .first();
+  await expect(card).toBeVisible();
+
+  await expect
+    .poll(async () => (await load()).analysis_status, { timeout: 140_000 })
+    .toBe('completed');
+  const analyzed = await load();
+  expect(analyzed.analysis_provider).toBe(config.suggestion_provider);
+  const suggestions = analyzed.claims.filter(
+    (claim) => claim.origin === config.suggestion_provider,
+  );
+  expect(suggestions.length).toBeGreaterThan(0);
+  for (const claim of suggestions) {
+    const original = analyzed.segments.find((segment) => segment.id === claim.segment_id)!;
+    expect(Array.from(original.text).slice(claim.start_char, claim.end_char).join('')).toBe(
+      claim.quote,
+    );
   }
-  const card = page.locator('.claim-card').filter({ hasText: 'Eigen selectie' }).first();
-  await card
-    .getByRole('textbox', { name: /Zoekterm voor claim/ })
-    .fill('water boiling temperature atmospheric pressure');
-  await card.getByRole('button', { name: /Zoek bronnen voor claim/ }).click();
-  await expect(card.locator('.source-card').first()).toBeVisible({ timeout: 50_000 });
-  await expect(card.locator('.source-title').first()).toHaveAttribute('href', /^https:\/\//);
-  const source = card.locator('.source-card').first();
-  await source.getByText('Waarom gevonden?').click();
-  await expect(source.getByText(/Titel:|Abstract:|Wikipedia vond/)).toBeVisible();
-  await source.getByRole('button', { name: 'Bewerken', exact: true }).click();
-  await source.getByLabel('Notities').fill('Gecontroleerde bronbewerking.');
-  await source.getByRole('button', { name: 'Opslaan' }).click();
-  await expect(source.getByText(/Gecontroleerde bronbewerking/)).toBeVisible();
-  await card.getByRole('button', { name: 'Bewerken & beoordelen' }).click();
-  await card
-    .getByLabel('Jouw notities')
-    .fill('Live browsertest: bronrelevantie blijft een journalistieke beoordeling.');
-  await card.getByLabel('Status', { exact: true }).selectOption('investigating');
+  const proposal = page.locator('#claim-' + suggestions[0].id);
+  await page.locator('#claim-row-' + suggestions[0].id).click();
+  await expect(
+    proposal.getByText(
+      config.suggestion_provider === 'ollama' ? 'Door AI geselecteerd' : 'Herkenningsregel',
+      { exact: true },
+    ),
+  ).toBeVisible();
+  await expect(proposal.locator('.claim-text')).toHaveText(suggestions[0].quote);
+  const manual = analyzed.claims.find((claim) => claim.origin === 'manual')!;
+  const manualRow = page.locator('#claim-row-' + manual.id);
+  await manualRow.click();
+  await card.getByRole('button', { name: /Toon passage/ }).click();
+  await expect(passage).toBeFocused();
+  await passage.getByRole('button', { name: /Claim.*Handmatig/ }).click();
+  await expect(manualRow).toBeFocused();
+
+  await card.getByRole('button', { name: 'Zoek bronnen', exact: true }).click();
+  const sourcePanel = card.getByRole('region', { name: 'Bronnen bij deze claim' });
+  const search = sourcePanel.getByRole('button', { name: /Zoek bronnen/ });
+  const query = sourcePanel.getByRole('textbox', { name: /Zoekterm/ });
+  const warnings: string[] = [];
+  for (const term of ['kookpunt water', 'water boiling temperature atmospheric pressure']) {
+    await query.fill(term);
+    const searched = page.waitForResponse((response) => response.url().endsWith('/search'));
+    await search.click();
+    const response = await searched;
+    expect(response.ok()).toBeTruthy();
+    warnings.push(...(await response.json()).warnings);
+    await expect(search).toBeEnabled();
+  }
+  await expect(sourcePanel.locator('.source-card').first()).toBeVisible({ timeout: 50_000 });
+  const research = (await load()).claims.find((claim) => claim.origin === 'manual')!;
+  expect(research.sources.length).toBeGreaterThan(0);
+  expect(research.sources.every((source) => source.claim_id === research.id)).toBeTruthy();
+  expect(
+    research.sources.every((source) => ['Wikipedia', 'Crossref'].includes(source.provider)),
+  ).toBeTruthy();
+  console.log(
+    JSON.stringify({
+      analysisProvider: analyzed.analysis_provider,
+      claims: suggestions.map(({ text, quote }) => ({ text, quote })),
+      sources: research.sources.map(({ provider, url, title }) => ({ provider, url, title })),
+      warnings,
+    }),
+  );
+  await expect(sourcePanel.getByRole('link', { name: /Open bron/ }).first()).toHaveAttribute(
+    'href',
+    /^https:\/\//,
+  );
+  const firstSource = sourcePanel.locator('.source-card').first();
+  await firstSource.getByText('Waarom gevonden?').click();
+  await expect(firstSource.getByText(/Titel:|Abstract:|Wikipedia vond/)).toBeVisible();
+  await firstSource.getByRole('button', { name: 'Bewerken', exact: true }).click();
+  await firstSource.getByLabel('Notities').fill('Bronrelevantie controleren.');
+  await firstSource.getByRole('button', { name: 'Opslaan' }).click();
+  await expect(firstSource.getByText('Bronrelevantie controleren.')).toBeVisible();
+
+  await card.getByText('Details en bewerken', { exact: true }).click();
+  await card.getByRole('button', { name: 'Claim bewerken' }).click();
+  await card.getByLabel('Jouw notities').fill('Context controleren bij de oorspronkelijke bron.');
   await card.getByRole('button', { name: 'Opslaan', exact: true }).click();
-  await expect(card.getByText('In onderzoek', { exact: true })).toBeVisible();
-  await page.screenshot({ path: '../artifacts/desktop-research.png', fullPage: true });
-  const originalName = await page.locator('.audio-label strong').innerText();
+  await expect(card.getByText('Context controleren bij de oorspronkelijke bron.')).toBeVisible();
+
+  const status = card.getByRole('combobox', { name: /Onderzoeksstatus/ });
+  const patched = page.waitForRequest(
+    (request) =>
+      request.method() === 'PATCH' && request.url().endsWith('/api/claims/' + research.id),
+  );
+  await status.selectOption('investigating');
+  expect((await patched).postDataJSON()).toEqual({ status: 'investigating' });
+  await expect(status).toBeEnabled();
+  await expect(status).toHaveValue('investigating');
+  const statusEndpoint = '**/api/claims/' + research.id;
+  const failStatus = (route: import('@playwright/test').Route) =>
+    route.fulfill({ status: 503, json: { detail: 'Testfout' } });
+  await page.route(statusEndpoint, failStatus, { times: 1 });
+  await status.selectOption('dismissed');
+  await expect(card.getByRole('alert')).toHaveText('Status opslaan mislukt.');
+  await expect(status).toHaveValue('investigating');
+
+  await passage.getByRole('button', { name: 'Bewerken', exact: true }).click();
+  await passage
+    .getByLabel('Passage bewerken')
+    .fill('Bij standaardluchtdruk kookt water bij 100 graden Celsius.');
+  await passage.getByRole('button', { name: 'Opslaan', exact: true }).click();
+  await expect(card.getByText(/Transcript gewijzigd/)).toBeVisible();
+  await expect(card.locator('.claim-text')).toHaveText(research.quote);
+
   await page.reload();
   await expect(page.getByLabel('Kies opname')).toHaveValue(id);
-  await expect(page.locator('.audio-label strong')).toHaveText(originalName);
+  await manualRow.click();
+  await expect(status).toHaveValue('investigating');
+  await card.getByText('Details en bewerken', { exact: true }).click();
+  await expect(card.getByText('Context controleren bij de oorspronkelijke bron.')).toBeVisible();
+  await card.getByText('Details en bewerken', { exact: true }).click();
+  const sourcesButton = card.getByRole('button', { name: 'Alle bronnen' });
   await expect(
-    page.getByText('Live browsertest: bronrelevantie blijft een journalistieke beoordeling.'),
-  ).toBeVisible();
-  await expect(page.getByText(/Gecontroleerde bronbewerking/)).toBeVisible();
+    card.getByRole('list', { name: 'Opgeslagen bronnen' }).getByRole('link'),
+  ).toHaveCount(Math.min(2, research.sources.length));
+  const exported = page.waitForEvent('download');
+  await page.getByRole('link', { name: 'Exporteer' }).click();
+  expect((await exported).suggestedFilename()).toMatch(/\.json$/);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: '../artifacts/makeover-desktop.png', fullPage: true });
+  await sourcesButton.click();
+  await expect(firstSource.getByText('Bronrelevantie controleren.')).toBeVisible();
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: '../artifacts/makeover-desktop-bronnen.png', fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.screenshot({ path: '../artifacts/mobile-research.png', fullPage: true });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
     true,
   );
+  const mobileTabs = page.getByRole('group', { name: 'Werkruimte kiezen' });
+  await mobileTabs.getByRole('button', { name: 'Intelligence' }).click();
+  await expect(manualRow).toHaveAttribute('aria-pressed', 'true');
+  await card.getByRole('button', { name: /Toon passage/ }).click();
+  await expect(passage).toBeFocused();
+  await expect(mobileTabs.getByRole('button', { name: 'Transcript' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await passage.getByRole('button', { name: /Claim.*Handmatig/ }).click();
+  await expect(manualRow).toBeFocused();
+  await expect(firstSource).toBeVisible();
+  await card.getByRole('button', { name: 'Bronpaneel sluiten' }).click();
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({ path: '../artifacts/makeover-mobiel.png', fullPage: true });
   expect(errors).toEqual([]);
 });

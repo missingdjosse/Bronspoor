@@ -1,7 +1,7 @@
 import json
 import time
 
-from conftest import FakeTranscriber, upload_ready
+from conftest import FakeTranscriber, upload_ready, wait_for_analysis
 from fastapi.testclient import TestClient
 
 from app.config import Settings
@@ -10,10 +10,6 @@ from app.models import Suggestion
 
 
 def test_normalized_ai_claim_keeps_citation_type_and_deduplicates(client, monkeypatch):
-    recording = upload_ready(client)
-    first, second = recording["segments"]
-    path = f"/api/recordings/{recording['id']}/suggest"
-
     async def select_passages(settings, segments):
         return "ollama", [
             Suggestion(
@@ -25,18 +21,19 @@ def test_normalized_ai_claim_keeps_citation_type_and_deduplicates(client, monkey
                 claim_type="statistical",
             )
             for segment, statement in [
-                (first, "De bevolking groeide met 20 procent."),
-                (second, "de bevolking groeide met 20 procent!"),
+                (segments[0], "De bevolking groeide met 20 procent."),
+                (segments[1], "de bevolking groeide met 20 procent!"),
             ]
         ]
 
-    monkeypatch.setattr("app.main.suggest", select_passages)
-    result = client.post(path).json()
-    assert result["added"] == 1
-    claim = result["recording"]["claims"][0]
+    monkeypatch.setattr("app.analysis.suggest", select_passages)
+    recording = upload_ready(client)
+    result = wait_for_analysis(client, recording["id"])
+    assert len(result["claims"]) == 1
+    claim = result["claims"][0]
     assert claim["text"] == "De bevolking groeide met 20 procent."
-    assert claim["quote"] == first["text"] and claim["claim_type"] == "statistical"
-    assert client.post(path).json()["added"] == 0
+    assert claim["quote"] == recording["segments"][0]["text"] and claim["claim_type"] == "statistical"
+    assert client.post(f"/api/recordings/{recording['id']}/suggest").json()["claims"] == result["claims"]
 
 
 def test_complete_editorial_flow_and_persistence(client, tmp_path):
@@ -45,9 +42,9 @@ def test_complete_editorial_flow_and_persistence(client, tmp_path):
     assert "file_path" not in recording
     assert recording["segments"][0]["end"] == 4.2
     assert client.get(f"/api/recordings/{recording_id}/audio").content == b"test boundary audio"
-    suggestions = client.post(f"/api/recordings/{recording_id}/suggest").json()
-    assert suggestions["provider"] == "heuristic"
-    claims = suggestions["recording"]["claims"]
+    suggestions = wait_for_analysis(client, recording_id)
+    assert suggestions["analysis_provider"] == "heuristic"
+    claims = suggestions["claims"]
     assert len(claims) == 1
     claim = claims[0]
     assert claim["origin"] == "heuristic" and claim["status"] == "open"
@@ -60,8 +57,14 @@ def test_complete_editorial_flow_and_persistence(client, tmp_path):
         "notes": "Vraag cijfers aan de spreker.",
     }
     assert client.patch(f"/api/claims/{claim['id']}", json=body).status_code == 200
-    repeated = client.post(f"/api/recordings/{recording_id}/suggest").json()["recording"]["claims"]
+    repeated = client.post(f"/api/recordings/{recording_id}/suggest").json()["claims"]
     assert len(repeated) == 1 and repeated[0]["text"] == body["text"]
+    same_anchor = client.post(
+        f"/api/recordings/{recording_id}/claims",
+        json={key: claim[key] for key in ("segment_id", "start_char", "end_char", "quote")},
+    )
+    assert same_anchor.status_code == 200
+    assert same_anchor.json()["claims"] == repeated
     # Real user links are accepted as explicitly manual, not verified search output.
     source_body = {
         "title": "Eigen onderzoeksbron",
@@ -109,8 +112,7 @@ def test_manual_selection_validation_and_cross_recording_guard(client):
     )
     response = client.post(f"/api/recordings/{first['id']}/claims", json=body)
     assert response.status_code == 201
-    claim = response.json()["claims"][0]
-    assert claim["origin"] == "manual"
+    claim = next(item for item in response.json()["claims"] if item["origin"] == "manual")
     assert client.delete(f"/api/claims/{claim['id']}").status_code == 204
     assert client.patch("/api/claims/missing", json={}).status_code == 422
     assert client.get("/api/recordings/missing").status_code == 404
@@ -147,7 +149,7 @@ def test_restart_recovers_interrupted_jobs(client, tmp_path):
 
 def test_sources_reject_unsafe_links_and_preserve_provenance(client, monkeypatch):
     recording = upload_ready(client)
-    claim = client.post(f"/api/recordings/{recording['id']}/suggest").json()["recording"]["claims"][0]
+    claim = wait_for_analysis(client, recording["id"])["claims"][0]
     base = {"title": "Testbron", "url": "javascript:alert(1)", "excerpt": "", "notes": ""}
     for url in ("javascript:alert(1)", "file:///etc/passwd", "https://user:secret@example.org/"):
         assert client.post(f"/api/claims/{claim['id']}/sources", json={**base, "url": url}).status_code == 422
@@ -207,24 +209,31 @@ def test_worker_keeps_api_available_and_bounds_queue(tmp_path):
 
 
 def test_suggestion_failure_never_silently_falls_back(client, monkeypatch):
-    recording = upload_ready(client)
-
     async def fail_provider(settings, segments):
         raise ValueError("Invalid model output")
 
-    monkeypatch.setattr("app.main.suggest", fail_provider)
-    assert client.post(f"/api/recordings/{recording['id']}/suggest").status_code == 502
-    assert client.get(f"/api/recordings/{recording['id']}").json()["claims"] == []
+    monkeypatch.setattr("app.analysis.suggest", fail_provider)
+    recording = upload_ready(client)
+    failed = wait_for_analysis(client, recording["id"], "failed")
+    assert failed["status"] == "ready" and failed["claims"] == []
+
+    async def recovered_provider(settings, segments):
+        return "heuristic", []
+
+    monkeypatch.setattr("app.analysis.suggest", recovered_provider)
+    assert client.post(f"/api/recordings/{recording['id']}/suggest").status_code == 202
+    assert wait_for_analysis(client, recording["id"])["claims"] == []
 
 
 def test_suggestions_do_not_attach_to_concurrently_edited_transcript(client, monkeypatch):
-    from app.models import Suggestion
-
-    recording = upload_ready(client)
-    segment = recording["segments"][0]
-
     async def concurrent_edit(settings, segments):
-        client.app.state.db.execute("UPDATE segments SET text='Nieuwe tekst' WHERE id=?", (segment["id"],))
+        import asyncio
+
+        segment = segments[0]
+        response = await asyncio.to_thread(
+            client.patch, f"/api/segments/{segment['id']}", json={"text": "Nieuwe tekst"}
+        )
+        assert response.status_code == 200
         return "ollama", [
             Suggestion(
                 segment_id=segment["id"],
@@ -234,9 +243,11 @@ def test_suggestions_do_not_attach_to_concurrently_edited_transcript(client, mon
             )
         ]
 
-    monkeypatch.setattr("app.main.suggest", concurrent_edit)
-    assert client.post(f"/api/recordings/{recording['id']}/suggest").status_code == 409
-    assert client.get(f"/api/recordings/{recording['id']}").json()["claims"] == []
+    monkeypatch.setattr("app.analysis.suggest", concurrent_edit)
+    recording = upload_ready(client)
+    settled = wait_for_analysis(client, recording["id"], "failed")
+    assert settled["claims"] == [] and "gewijzigd" in settled["analysis_error"]
+    assert settled["segments"][0]["text"] == "Nieuwe tekst"
 
 
 def test_unicode_selection_matches_python_codepoints(client):
@@ -254,4 +265,5 @@ def test_unicode_selection_matches_python_codepoints(client):
         },
     )
     assert result.status_code == 201
-    assert result.json()["claims"][0]["anchor_stale"] is False
+    manual = next(claim for claim in result.json()["claims"] if claim["origin"] == "manual")
+    assert manual["anchor_stale"] is False

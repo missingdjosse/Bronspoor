@@ -13,6 +13,24 @@ const sourceTypes: Record<string, string> = {
   'posted-content': 'Online publicatie',
   dataset: 'Dataset',
 };
+
+export function SourceReference({ source }: { source: Source }) {
+  const publication = source.provider === 'Handmatig' ? null : source.metadata?.publication;
+  const year = source.provider === 'Handmatig' ? null : source.metadata?.year;
+  return (
+    <>
+      <a href={source.url} target="_blank" rel="noopener noreferrer">
+        {source.title} <Icon name="arrow" size={13} />
+      </a>
+      <small>
+        {[publication || new URL(source.url).hostname, source.provider, year]
+          .filter(Boolean)
+          .join(' · ')}
+      </small>
+    </>
+  );
+}
+
 export function SourceForm({
   initial,
   onSave,
@@ -136,7 +154,7 @@ export function SourceCard({
             ? 'Handmatig · link niet gecontroleerd'
             : source.provider}
         </span>
-        <span>{new Date(source.retrieved_at).toLocaleDateString('nl-BE')}</span>
+        <span>Opgehaald: {new Date(source.retrieved_at).toLocaleDateString('nl-BE')}</span>
       </div>
       {editing ? (
         <SourceForm
@@ -151,8 +169,10 @@ export function SourceCard({
       ) : (
         <>
           <a className="source-title" href={source.url} target="_blank" rel="noopener noreferrer">
-            {source.title}
-            <Icon name="arrow" size={15} />
+            <span>{source.title}</span>
+            <span className="open-source">
+              Open bron <Icon name="arrow" size={15} />
+            </span>
           </a>
           <span className="source-domain">{new URL(source.url).hostname}</span>
           <p>{sourceType}</p>

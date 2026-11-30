@@ -44,3 +44,13 @@ def upload_ready(client):
             return row
         time.sleep(0.01)
     pytest.fail("Worker did not finish")
+
+
+def wait_for_analysis(client, recording_id, expected="completed"):
+    for _ in range(200):
+        row = client.get(f"/api/recordings/{recording_id}").json()
+        if row["analysis_status"] in ("failed", "completed"):
+            assert row["analysis_status"] == expected, row
+            return row
+        time.sleep(0.01)
+    pytest.fail("Analysis did not finish")

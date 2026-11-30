@@ -33,12 +33,14 @@ with httpx.Client(base_url=f"http://127.0.0.1:{args.port}/api", timeout=130) as 
     assert result["language"] == "nl", result
     assert any("water" in s["text"].lower() for s in result["segments"]), result
     assert all(0 <= s["start"] < s["end"] for s in result["segments"]), result
-    suggestions = client.post(f"/recordings/{recording_id}/suggest")
-    assert suggestions.is_success, suggestions.text
-    suggestions.raise_for_status()
-    suggested = suggestions.json()
-    assert suggested["provider"] == args.provider, suggested
-    claims = suggested["recording"]["claims"]
+    for _ in range(135):
+        suggested = client.get(f"/recordings/{recording_id}").json()
+        if suggested["analysis_status"] in ("completed", "failed"):
+            break
+        time.sleep(1)
+    assert suggested["analysis_status"] == "completed", suggested
+    assert suggested["analysis_provider"] == args.provider, suggested
+    claims = suggested["claims"]
     assert claims and all(
         c["origin"] == args.provider and c["reason"] for c in claims
     ), suggested
