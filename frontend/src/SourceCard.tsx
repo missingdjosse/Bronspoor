@@ -14,7 +14,7 @@ const sourceTypes: Record<string, string> = {
   dataset: 'Dataset',
 };
 
-export function SourceReference({ source }: { source: Source }) {
+export function SourceReference({ source, recent }: { source: Source; recent: boolean }) {
   const publication = source.provider === 'Handmatig' ? null : source.metadata?.publication;
   const year = source.provider === 'Handmatig' ? null : source.metadata?.year;
   return (
@@ -23,7 +23,12 @@ export function SourceReference({ source }: { source: Source }) {
         {source.title} <Icon name="arrow" size={13} />
       </a>
       <small>
-        {[publication || new URL(source.url).hostname, source.provider, year]
+        {[
+          source.provider,
+          publication || new URL(source.url).hostname,
+          year,
+          source.query ? (recent ? 'Nieuw opgeslagen' : 'Eerder opgeslagen') : null,
+        ]
           .filter(Boolean)
           .join(' · ')}
       </small>

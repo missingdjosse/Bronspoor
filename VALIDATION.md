@@ -35,3 +35,18 @@ Twee opeenvolgende zoekopdrachten leverden vier Wikipedia-pagina's op voor `kook
 ## Repositorystatus
 
 De volledige lijst met toevoegbare bestanden en de Git-status zijn bekeken. De SQLite-database, virtuele omgevingen, buildresultaten, tijdelijke testdata en `.env`-bestanden vallen onder de ignore-regels. Een gerichte scan op gangbare sleutelpatronen vond geen treffers in de toevoegbare bestanden. De repository had geen commits en de projectbestanden zijn nog niet gestaged.
+
+## Redactionele werkruimte · 30 november 2026
+
+| Controle | Resultaat | Testomgeving |
+| --- | --- | --- |
+| Pytest | 38 geslaagd | Echte FastAPI-routes en tijdelijke SQLite. Testdoubles voor Whisper, Ollama en providers waar vereist. |
+| Vitest | 15 geslaagd | Nagebootste HTTP- en browserinterfaces, inclusief meersegmentselectie, vertraagde zoekacties, onderzoeksstatus en focus in een gefilterde lijst. |
+| Chromium | 2 geslaagd | Echte backend, Whisper en lokaal Ollama met synthetische Nederlandse input. De bronzoekflow gebruikte Wikipedia en Crossref. De opnametest gebruikte native MediaRecorder met een nagebootste microfoon. |
+| TypeScript, productiebuild, Ruff, Prettier en Git-diff | Geslaagd | Lokale projectcommando’s. |
+
+De Chromium-flow controleerde upload, transcriptietaal, automatische suggesties, letterlijke citaten, bladeren tussen lijst en transcript, bronzoeken en bewerken, de status-PATCH en de foutmelding na een geïnjecteerde HTTP 503, herladen, JSON-export en mobiele navigatie. De test selecteerde ook gedeeltelijke tekst over twee passages en vergeleek de opgeslagen spanlijst en het zichtbare citaat. De afzonderlijke opnametest gebruikte synthetische audio als microfooninvoer.
+
+De visuele controle gebruikt een geïsoleerd synthetisch dossier. De getoonde vraag, ontkenning en beperking zijn fixturetekst. De bronlinks en oorspronkelijke zoekmetadata komen uit een eerdere live providerproef. De gewone werkruimte is afzonderlijk gecontroleerd via `http://127.0.0.1:5173/` met haar normale backend en bestaande dossiers.
+
+Bij de daaropvolgende acceptatiecontrole slaagden 16 frontendtests, inclusief de regressietest voor een vertraagde bronverversing bij een gelijktijdige statuswijziging. Deze resultaten zijn lokaal gemeten. De [Checks-workflow op GitHub](https://github.com/missingdjosse/Bronspoor/actions/workflows/checks.yml) rapporteert afzonderlijk per commit.

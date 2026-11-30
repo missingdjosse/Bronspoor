@@ -164,10 +164,16 @@ test('Whisper → automatic suggestions → linked passages and live sources →
   await passage.getByRole('button', { name: 'Opslaan', exact: true }).click();
   await expect(card.getByText(/Transcript gewijzigd/)).toBeVisible();
   await expect(card.locator('.claim-text')).toHaveText(research.quote);
+  await card.getByRole('button', { name: /Toon passage/ }).click();
+  await expect(passage).toBeFocused();
+  await expect(passage).not.toHaveClass(/selected/);
+  await expect(
+    passage.getByRole('button', { name: /Handmatig.*Transcript gewijzigd/ }),
+  ).toBeVisible();
 
   await page.reload();
   await expect(page.getByLabel('Kies opname')).toHaveValue(id);
-  await manualRow.click();
+  if ((await manualRow.getAttribute('aria-expanded')) === 'false') await manualRow.click();
   await expect(status).toHaveValue('investigating');
   await card.getByText('Details en bewerken', { exact: true }).click();
   await expect(card.getByText('Context controleren bij de oorspronkelijke bron.')).toBeVisible();
@@ -191,7 +197,7 @@ test('Whisper → automatic suggestions → linked passages and live sources →
   );
   const mobileTabs = page.getByRole('group', { name: 'Werkruimte kiezen' });
   await mobileTabs.getByRole('button', { name: 'Intelligence' }).click();
-  await expect(manualRow).toHaveAttribute('aria-pressed', 'true');
+  await expect(manualRow).toHaveAttribute('aria-expanded', 'true');
   await card.getByRole('button', { name: /Toon passage/ }).click();
   await expect(passage).toBeFocused();
   await expect(mobileTabs.getByRole('button', { name: 'Transcript' })).toHaveAttribute(
@@ -204,5 +210,36 @@ test('Whisper → automatic suggestions → linked passages and live sources →
   await card.getByRole('button', { name: 'Bronpaneel sluiten' }).click();
   await page.evaluate(() => window.scrollTo(0, 0));
   await page.screenshot({ path: '../artifacts/makeover-mobiel.png', fullPage: true });
+  await mobileTabs.getByRole('button', { name: 'Transcript' }).click();
+  const paragraphs = page.locator('.segment-text');
+  expect(await paragraphs.count()).toBeGreaterThan(1);
+  const selectedText = await paragraphs.evaluateAll(([first, second]) => {
+    const start = first.firstChild as Text;
+    const end = second.firstChild as Text;
+    const startOffset = Array.from(start.data).slice(0, 1).join('').length;
+    const endOffset = Array.from(end.data).slice(0, 8).join('').length;
+    const range = document.createRange();
+    range.setStart(start, startOffset);
+    range.setEnd(end, endOffset);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    second.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    return [start.data.slice(startOffset), end.data.slice(0, endOffset)].join('\n');
+  });
+  await page.getByRole('button', { name: 'Markeer claim', exact: true }).click();
+  await expect
+    .poll(async () => (await load()).claims.find((c) => c.quote === selectedText)?.spans?.length)
+    .toBe(2);
+  const context = (await load()).claims.find((c) => c.quote === selectedText)!;
+  const contextRow = page.locator('#claim-row-' + context.id);
+  await expect(contextRow).toHaveAttribute('aria-expanded', 'true');
+  await expect(contextRow.locator('.claim-text')).toHaveJSProperty('textContent', selectedText);
+  await expect(
+    page
+      .getByRole('list', { name: 'Controlepunten' })
+      .getByRole('button', { expanded: true })
+      .filter({ has: page.locator('.claim-text') }),
+  ).toHaveCount(1);
   expect(errors).toEqual([]);
 });

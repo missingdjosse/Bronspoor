@@ -450,6 +450,10 @@ describe('Journalistieke werkruimte', () => {
     };
     recording.claims = [claim];
     const bodies: unknown[] = [];
+    let finishStatus!: () => void;
+    const pendingStatus = new Promise<void>((resolve) => {
+      finishStatus = resolve;
+    });
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: string, init?: RequestInit) => {
@@ -457,6 +461,7 @@ describe('Journalistieke werkruimte', () => {
           const body = JSON.parse(String(init?.body));
           bodies.push(body);
           if (body.status === 'dismissed') return new Response('{}', { status: 503 });
+          if (body.status === 'investigating') await pendingStatus;
           claim.status = body.status;
           return new Response(JSON.stringify({ ...claim, notes: 'Oude notitie uit PATCH' }));
         }
@@ -474,7 +479,118 @@ describe('Journalistieke werkruimte', () => {
     expect(status).toHaveValue('reviewed');
     await user.click(within(card).getByText('Details en bewerken'));
     expect(within(card).getByText('Een bewaarde notitie')).toBeVisible();
-    expect(bodies).toEqual([{ status: 'reviewed' }, { status: 'dismissed' }]);
+    const filter = screen.getByRole('combobox', { name: 'Claims filteren' });
+    await user.selectOptions(filter, 'reviewed');
+    status.focus();
+    await user.selectOptions(status, 'investigating');
+    const details = within(card).getByText('Details en bewerken');
+    details.focus();
+    expect(details).toHaveFocus();
+    await act(async () => finishStatus());
+    await waitFor(() => expect(card).not.toBeVisible());
+    expect(filter).toHaveFocus();
+    expect(bodies).toEqual([
+      { status: 'reviewed' },
+      { status: 'dismissed' },
+      { status: 'investigating' },
+    ]);
+  });
+
+  it('preserves a saved status and newer search draft when a source refresh arrives late', async () => {
+    const user = userEvent.setup();
+    const recording = fixture();
+    const segment = recording.segments[0];
+    const source: Source = {
+      id: 'source-1',
+      claim_id: 'c1',
+      title: 'Eerder bewaarde bron',
+      url: 'https://example.org/source',
+      excerpt: '',
+      provider: 'Handmatig',
+      query: '',
+      retrieved_at: recording.created_at,
+      notes: '',
+      provenance: '{}',
+    };
+    const claim: Claim = {
+      id: 'c1',
+      recording_id: recording.id,
+      segment_id: segment.id,
+      start_char: 0,
+      end_char: segment.text.length,
+      quote: segment.text,
+      text: segment.text,
+      reason: 'Controleer de telling.',
+      query: 'bevolking groeicijfers',
+      origin: 'manual',
+      status: 'open',
+      notes: '',
+      anchor_stale: false,
+      sources: [source],
+    };
+    recording.claims = [claim];
+    const heldReads: Array<() => void> = [];
+    const json = (data: unknown) => new Response(JSON.stringify(data));
+    let holdReads = false;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === '/api/recordings') return json([recording]);
+        if (url === '/api/recordings/r1') {
+          const snapshot = json(recording);
+          if (holdReads) await new Promise<void>((resolve) => heldReads.push(resolve));
+          return snapshot;
+        }
+        if (url === '/api/sources/source-1' && init?.method === 'PATCH') {
+          Object.assign(source, JSON.parse(String(init.body)));
+          return json(source);
+        }
+        if (url === '/api/claims/c1' && init?.method === 'PATCH') {
+          const body = JSON.parse(String(init.body));
+          expect(body).toEqual({ status: 'reviewed' });
+          claim.status = body.status;
+          return json(claim);
+        }
+        return json({ status: 'ok', suggestion_provider: 'heuristic' });
+      }),
+    );
+
+    const workspace = render(<App />);
+    const card = await screen.findByRole('article', { name: claim.quote });
+    await user.click(within(card).getByRole('button', { name: 'Alle bronnen' }));
+    await user.click(within(card).getByRole('button', { name: 'Bewerken' }));
+    await user.type(within(card).getByLabelText('Notities'), 'Bronnotitie acceptatie');
+    holdReads = true;
+    await user.click(within(card).getByRole('button', { name: 'Opslaan' }));
+    await waitFor(() => expect(heldReads).toHaveLength(1));
+
+    const query = within(card).getByRole('textbox', { name: /Zoekterm voor claim/ });
+    await user.clear(query);
+    await user.type(query, 'nieuw zoekconcept');
+    const status = within(card).getByRole('combobox', { name: /Onderzoeksstatus/ });
+    await user.selectOptions(status, 'reviewed');
+    await waitFor(() => expect(heldReads).toHaveLength(2));
+    await act(async () => heldReads[0]());
+    expect(status).toHaveValue('reviewed');
+    expect(query).toHaveValue('nieuw zoekconcept');
+    await act(async () => heldReads[1]());
+    expect(status).toHaveValue('reviewed');
+    expect(await within(card).findByText(/Bronnotitie acceptatie/)).toBeVisible();
+    expect(query).toHaveValue('nieuw zoekconcept');
+
+    holdReads = false;
+    workspace.unmount();
+    render(<App />);
+    const reopened = await screen.findByRole('article', { name: claim.quote });
+    expect(within(reopened).getByRole('combobox', { name: /Onderzoeksstatus/ })).toHaveValue(
+      'reviewed',
+    );
+    await user.click(within(reopened).getByRole('button', { name: 'Alle bronnen' }));
+    expect(within(reopened).getByText(/Bronnotitie acceptatie/)).toBeVisible();
+    expect(within(reopened).getByRole('link', { name: /Eerder bewaarde bron/ })).toHaveAttribute(
+      'href',
+      source.url,
+    );
   });
 
   it('keeps failures visible and never renders invented content', async () => {
@@ -636,20 +752,20 @@ describe('Journalistieke werkruimte', () => {
         screen.getByRole('region', { name: 'Intelligence' }),
       ).findByRole('button', { name: /^De Handmatig gemarkeerd/ });
       await user.click(screen.getByRole('button', { name: 'Hele passage markeren' }));
-      const filter = screen.getByRole('button', { name: 'Afgerond' });
+      const filter = screen.getByRole('combobox', { name: 'Claims filteren' });
       if (selection === 'claim') {
         await user.click(screen.getByRole('button', { name: /Claim 1 · Handmatig/ }));
         await waitFor(() => expect(selected).toHaveFocus());
       } else {
-        await user.click(filter);
+        await user.selectOptions(filter, 'reviewed');
       }
       finishMark();
       await screen.findByRole('button', { name: /Claim 2 · Handmatig gemarkeerd/ });
       if (selection === 'claim') {
-        expect(selected).toHaveAttribute('aria-pressed', 'true');
+        expect(selected).toHaveAttribute('aria-expanded', 'true');
         expect(selected).toHaveFocus();
       } else {
-        expect(filter).toHaveAttribute('aria-pressed', 'true');
+        expect(filter).toHaveValue('reviewed');
         expect(filter).toHaveFocus();
       }
     },

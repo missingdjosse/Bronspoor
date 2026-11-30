@@ -4,7 +4,7 @@ import { ClaimCard } from './ClaimCard';
 import { Icon } from './Icon';
 import { Recorder } from './Recorder';
 import { Transcript } from './Transcript';
-import { claimOrigins, claimSpans, claimStatuses } from './types';
+import { claimSpans } from './types';
 import type {
   Claim,
   ClaimStatus,
@@ -24,9 +24,16 @@ const languageNames = new Intl.DisplayNames(['nl-BE'], { type: 'language' });
 const filters = [
   ['all', 'Alle claims'],
   ['open', 'Open onderzoek'],
+  ['investigating', 'In onderzoek'],
   ['reviewed', 'Afgerond'],
   ['dismissed', 'Terzijde gelegd'],
 ] as const;
+
+type ClaimFilter = (typeof filters)[number][0];
+
+function matchesFilter(status: ClaimStatus, filter: string) {
+  return filter === 'all' || status === filter || (filter === 'open' && status === 'investigating');
+}
 
 export default function App() {
   const [recordings, setRecordings] = useState<RecordingSummary[]>([]);
@@ -41,10 +48,11 @@ export default function App() {
   const [pendingStatuses, setPendingStatuses] = useState<Partial<Record<string, ClaimStatus>>>({});
   const [activeClaim, setActiveClaim] = useState<string | null>(null);
   const [extendingClaim, setExtendingClaim] = useState<string | null>(null);
-  const [filter, setFilter] = useState<(typeof filters)[number][0]>('all');
+  const [filter, setFilter] = useState<ClaimFilter>('all');
   const [mobilePanel, setMobilePanel] = useState<'transcript' | 'intelligence'>('transcript');
   const [deleteConfirm, setDeleteConfirm] = useState(false);
   const input = useRef<HTMLInputElement>(null);
+  const filterControl = useRef<HTMLSelectElement>(null);
   const player = useRef<HTMLAudioElement>(null);
   const currentId = useRef<string | null>(null);
   const loadSequence = useRef(0);
@@ -92,7 +100,6 @@ export default function App() {
         setNotice('');
         setDeleteConfirm(false);
         setFilter('all');
-        setMobilePanel('transcript');
       } catch (err) {
         if (sequence === loadSequence.current)
           fail(err instanceof Error ? err.message : 'Laden mislukt.');
@@ -154,6 +161,9 @@ export default function App() {
   async function changeClaimStatus(claimId: string, status: ClaimStatus) {
     if (!recordId || !isCurrent(recordId, view) || statusRequests.current.has(claimId)) return;
     statusRequests.current.add(claimId);
+    const selection = selectionSequence.current;
+    const card = document.getElementById(`claim-${claimId}`);
+    const initiatedInClaim = card?.contains(document.activeElement);
     setPendingStatuses((previous) => ({ ...previous, [claimId]: status }));
     try {
       const saved = await api<{ status: ClaimStatus }>(`/claims/${claimId}`, {
@@ -162,7 +172,17 @@ export default function App() {
       });
       if (isCurrent(recordId, view)) {
         // Ignore detail requests that began before the PATCH finished.
-        ++readSequence.current;
+        appliedReadSequence.current = ++readSequence.current;
+        const activeFilter = filterControl.current;
+        if (
+          activeFilter &&
+          !matchesFilter(saved.status, activeFilter.value) &&
+          selection === selectionSequence.current &&
+          (card?.contains(document.activeElement) ||
+            (initiatedInClaim && document.activeElement === document.body))
+        ) {
+          activeFilter.focus();
+        }
         setCurrent((previous) =>
           previous?.id === recordId
             ? {
@@ -302,21 +322,11 @@ export default function App() {
     }
   }
   const claims = current?.claims ?? [];
-  const visibleClaims = claims.filter(
-    (c) =>
-      filter === 'all' ||
-      (filter === 'open'
-        ? c.status === 'open' || c.status === 'investigating'
-        : c.status === filter),
-  );
-  const selectedClaim = visibleClaims.find((claim) => claim.id === activeClaim) ?? visibleClaims[0];
-  const originCounts = claims.reduce<Record<Claim['origin'], number>>(
-    (counts, claim) => {
-      counts[claim.origin]++;
-      return counts;
-    },
-    { ollama: 0, manual: 0, heuristic: 0 },
-  );
+  const visibleClaims = claims.filter((claim) => matchesFilter(claim.status, filter));
+  const selectedClaim =
+    activeClaim === ''
+      ? undefined
+      : (visibleClaims.find((claim) => claim.id === activeClaim) ?? visibleClaims[0]);
   const segmentsById = new Map(current?.segments.map((segment) => [segment.id, segment]));
   function timestamp(claim: Claim) {
     const spans = claimSpans(claim);
@@ -344,7 +354,10 @@ export default function App() {
             <select
               aria-label="Kies opname"
               value={current?.id ?? ''}
-              onChange={(event) => void open(event.target.value)}
+              onChange={(event) => {
+                setMobilePanel('transcript');
+                void open(event.target.value);
+              }}
               disabled={uploading}
             >
               <option value="" disabled>
@@ -520,7 +533,9 @@ export default function App() {
                   segments={current.segments}
                   claims={claims}
                   activeSegments={
-                    selectedClaim ? claimSpans(selectedClaim).map((span) => span.segment_id) : []
+                    selectedClaim && !selectedClaim.anchor_stale
+                      ? claimSpans(selectedClaim).map((span) => span.segment_id)
+                      : []
                   }
                   extending={extendingClaim !== null}
                   onSelectionChange={noteTranscriptSelection}
@@ -564,46 +579,35 @@ export default function App() {
               aria-labelledby="claims-heading"
             >
               <div className="panel-header intelligence-header">
-                <div className="heading-line">
+                <div>
                   <h2 id="claims-heading">Intelligence</h2>
-                  <span className="panel-meta">Factchecklijst</span>
+                  <span className="panel-meta">
+                    {visibleClaims.length === claims.length
+                      ? claims.length
+                      : `${visibleClaims.length} van ${claims.length}`}{' '}
+                    {claims.length === 1 ? 'controlepunt' : 'controlepunten'}
+                    {current?.analysis_status === 'completed' && ' · Analyse klaar'}
+                  </span>
+                  <p className="claims-guidance">AI stelt controles voor. Jij beoordeelt.</p>
                 </div>
-                <p>
-                  AI selecteert uitspraken voor controle. Jij onderzoekt de bronnen en beoordeelt de
-                  claim.
-                </p>
-                <div className="origin-counts" aria-label="Herkomst controlepunten">
-                  <span>
-                    <strong>{originCounts.ollama}</strong> door AI geselecteerd
-                  </span>
-                  <span>
-                    <strong>{originCounts.manual}</strong> handmatig gemarkeerd
-                  </span>
-                  <span>
-                    <strong>{originCounts.heuristic}</strong> via herkenningsregels
-                  </span>
-                </div>
-              </div>
-              <div className="claims-toolbar">
-                <div className="filters" role="group" aria-label="Claims filteren">
+                <select
+                  aria-label="Claims filteren"
+                  ref={filterControl}
+                  value={filter}
+                  onChange={(event) => {
+                    const nextFilter = filters.find(([key]) => key === event.target.value)?.[0];
+                    if (!nextFilter) return;
+                    ++selectionSequence.current;
+                    setExtendingClaim(null);
+                    setFilter(nextFilter);
+                  }}
+                >
                   {filters.map(([key, label]) => (
-                    <button
-                      type="button"
-                      key={key}
-                      aria-pressed={filter === key}
-                      onClick={() => {
-                        ++selectionSequence.current;
-                        setExtendingClaim(null);
-                        setFilter(key);
-                      }}
-                    >
+                    <option key={key} value={key}>
                       {label}
-                    </button>
+                    </option>
                   ))}
-                </div>
-                <span className="filter-count">
-                  {visibleClaims.length} van {claims.length}
-                </span>
+                </select>
               </div>
               {(canStartAnalysis ||
                 analyzing ||
@@ -644,35 +648,44 @@ export default function App() {
                   )}
                 </div>
               )}
-              {visibleClaims.length > 0 ? (
-                <ul className="claim-list" aria-label="Controlepunten">
-                  {visibleClaims.map((claim) => (
-                    <li key={claim.id}>
-                      <button
-                        type="button"
-                        id={`claim-row-${claim.id}`}
-                        className="claim-row"
-                        aria-pressed={claim.id === selectedClaim?.id}
-                        aria-controls={`claim-${claim.id}`}
-                        onClick={() => showClaim(claim.id)}
-                      >
-                        <span className="claim-row-quote">{claim.quote}</span>
-                        <span className="claim-row-meta">
-                          <span>{claimOrigins[claim.origin]}</span>
-                          <span>{timestamp(claim)}</span>
-                          <span>{claimStatuses[claim.status]}</span>
-                          {claim.anchor_stale && (
-                            <span className="warning">Transcript gewijzigd</span>
-                          )}
-                          <span>
-                            {claim.sources.length} {claim.sources.length === 1 ? 'bron' : 'bronnen'}
-                          </span>
-                        </span>
-                      </button>
+              {claims.length > 0 && (
+                <ul
+                  className="claim-list"
+                  aria-label="Controlepunten"
+                  hidden={!visibleClaims.length}
+                >
+                  {claims.map((claim, index) => (
+                    <li key={claim.id} hidden={!visibleClaims.includes(claim)}>
+                      <ClaimCard
+                        claim={claim}
+                        index={index}
+                        timestamp={timestamp(claim)}
+                        hidden={claim.id !== selectedClaim?.id}
+                        onToggle={() => {
+                          if (claim.id === selectedClaim?.id) {
+                            ++selectionSequence.current;
+                            setExtendingClaim(null);
+                            setActiveClaim('');
+                          } else {
+                            showClaim(claim.id);
+                          }
+                        }}
+                        newInView={newRecording === recordId || newClaims.includes(claim.id)}
+                        pendingStatus={pendingStatuses[claim.id]}
+                        onShowPassage={() => showPassage(claim.id, claim.segment_id)}
+                        onExtendContext={() => {
+                          setExtendingClaim(claim.id);
+                          showPassage(claim.id, claim.segment_id);
+                        }}
+                        onChangeStatus={changeClaimStatus}
+                        refresh={refreshView}
+                        onError={failView}
+                      />
                     </li>
                   ))}
                 </ul>
-              ) : (
+              )}
+              {!visibleClaims.length && (
                 <div className="empty-state claims-empty">
                   <h3>{claims.length ? 'Geen claims in dit filter' : 'Nog geen claims'}</h3>
                   <p>
@@ -684,27 +697,6 @@ export default function App() {
                   </p>
                 </div>
               )}
-              <div className="claims-body">
-                {claims.map((claim, index) => (
-                  <ClaimCard
-                    key={claim.id}
-                    claim={claim}
-                    index={index}
-                    timestamp={timestamp(claim)}
-                    hidden={claim.id !== selectedClaim?.id}
-                    newInView={newRecording === recordId || newClaims.includes(claim.id)}
-                    pendingStatus={pendingStatuses[claim.id]}
-                    onShowPassage={() => showPassage(claim.id, claim.segment_id)}
-                    onExtendContext={() => {
-                      setExtendingClaim(claim.id);
-                      showPassage(claim.id, claim.segment_id);
-                    }}
-                    onChangeStatus={changeClaimStatus}
-                    refresh={refreshView}
-                    onError={failView}
-                  />
-                ))}
-              </div>
             </section>
           </div>
           <footer className="workspace-footer">

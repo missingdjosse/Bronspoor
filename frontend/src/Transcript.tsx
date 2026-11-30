@@ -231,20 +231,26 @@ export function Transcript({
                     >
                       Bewerken
                     </button>
-                    {linked.map((claim) => (
-                      <button
-                        className={`segment-claim ${claim.origin === 'manual' ? '' : 'suggested'}`}
-                        key={claim.id}
-                        onClick={() => onSelect(claim.id)}
-                      >
-                        <Icon name="bookmark" size={12} />
-                        Claim {claims.indexOf(claim) + 1}
-                        {' · '}
-                        {claimOrigins[claim.origin]}
-                      </button>
-                    ))}
+                    {linked.map((claim) => {
+                      const label = `Claim ${claims.indexOf(claim) + 1}`;
+                      return (
+                        <button
+                          className="segment-claim"
+                          key={claim.id}
+                          onClick={() => onSelect(claim.id)}
+                          aria-label={`${label} · ${claimOrigins[claim.origin]}${claim.anchor_stale ? ' · Transcript gewijzigd' : ''}`}
+                        >
+                          <Icon name="bookmark" size={12} />
+                          {label}
+                          {claim.anchor_stale && (
+                            <span className="warning">· Transcript gewijzigd</span>
+                          )}
+                        </button>
+                      );
+                    })}
                     <button
                       className="text-button muted mark-all"
+                      aria-label="Hele passage markeren"
                       disabled={busy || extending}
                       onClick={() =>
                         void onMark({
@@ -259,7 +265,7 @@ export function Transcript({
                         })
                       }
                     >
-                      Hele passage markeren
+                      Markeer passage
                     </button>
                   </div>
                 </>

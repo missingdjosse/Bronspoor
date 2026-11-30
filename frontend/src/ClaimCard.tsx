@@ -25,6 +25,7 @@ export function ClaimCard({
   index,
   timestamp,
   hidden,
+  onToggle,
   newInView,
   pendingStatus,
   onShowPassage,
@@ -37,6 +38,7 @@ export function ClaimCard({
   index: number;
   timestamp: string;
   hidden: boolean;
+  onToggle?: () => void;
   newInView: boolean;
   pendingStatus?: ClaimStatus;
   onShowPassage: () => void;
@@ -146,343 +148,371 @@ export function ClaimCard({
       className="claim-card"
       id={`claim-${claim.id}`}
       aria-labelledby={`claim-title-${claim.id}`}
-      hidden={hidden}
-      tabIndex={-1}
     >
-      <div className="claim-top">
-        <span className={`claim-origin origin-${claim.origin}`}>{claimOrigins[claim.origin]}</span>
-        <button type="button" className="text-button passage-link" onClick={onShowPassage}>
-          {claim.spans && claim.spans.length > 1 ? 'Toon passages' : 'Toon passage'} · {timestamp}
+      <h3 className="claim-summary">
+        <button
+          id={`claim-row-${claim.id}`}
+          type="button"
+          className="claim-row"
+          aria-expanded={!hidden}
+          aria-controls={`claim-study-${claim.id}`}
+          onClick={onToggle}
+        >
+          <span className="claim-text" id={`claim-title-${claim.id}`}>
+            {claim.quote}
+          </span>
+          <span className="claim-row-meta">
+            <span className="claim-origin">{claimOrigins[claim.origin]}</span>
+            <span>{timestamp}</span>
+            {hidden && <span>{claimStatuses[claim.status]}</span>}
+            {hidden && claim.anchor_stale && <span className="warning">Transcript gewijzigd</span>}
+          </span>
+          <span className="claim-toggle-icon" aria-hidden="true">
+            {hidden ? '+' : '−'}
+          </span>
         </button>
-      </div>
-      <h3 className="claim-text" id={`claim-title-${claim.id}`}>
-        {claim.quote}
       </h3>
-      <p className="claim-reason">
-        <strong>{claim.origin === 'ollama' ? 'Controlevoorstel' : 'Onderzoeksaanwijzing'}</strong>
-        {claim.reason.trim() || 'Er is geen toelichting opgeslagen.'}
-      </p>
-      {claim.anchor_stale && (
-        <p className="warning small-notice">
-          Transcript gewijzigd: de oorspronkelijke passage is bewaard. Controleer de koppeling.
+      <div className="claim-study" id={`claim-study-${claim.id}`} hidden={hidden}>
+        <p className="claim-reason">
+          <strong>{claim.origin === 'ollama' ? 'Controlevoorstel' : 'Onderzoeksaanwijzing'}</strong>
+          {claim.reason.trim() || 'Er is geen toelichting opgeslagen.'}
         </p>
-      )}
-      <div className="claim-controls">
-        <label className="claim-status-control">
-          Onderzoeksstatus
-          <select
-            aria-label={`Onderzoeksstatus voor claim ${index + 1}`}
-            aria-describedby={`research-status-help-${claim.id}`}
-            disabled={pendingStatus !== undefined}
-            value={pendingStatus ?? claim.status}
-            onChange={(event) => {
-              const value = event.target.value;
-              if (Object.hasOwn(claimStatuses, value)) void saveStatus(value as ClaimStatus);
-            }}
-          >
-            {Object.entries(claimStatuses).map(([value, label]) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
-      <p id={`research-status-help-${claim.id}`} className="visually-hidden">
-        Afgerond betekent dat het onderzoek is afgesloten.
-      </p>
-      {pendingStatus && (
-        <p className="small-notice" role="status">
-          Status opslaan…
-        </p>
-      )}
-      {statusError && (
-        <p className="small-notice warning" role="alert">
-          {statusError}
-        </p>
-      )}
-      <details className="quote-details">
-        <summary>Details en bewerken</summary>
-        {!claim.anchor_stale && (
-          <button type="button" className="text-button" onClick={onExtendContext}>
-            Context uitbreiden
-          </button>
+        {claim.anchor_stale && (
+          <p className="warning small-notice">
+            Transcript gewijzigd: de oorspronkelijke passage is bewaard. Controleer de koppeling.
+          </p>
         )}
-        {claim.text.trim() !== claim.quote.trim() && (
-          <div className="working-statement">
-            <strong>
-              {claim.origin === 'ollama' ? 'Werkformulering · AI-interpretatie' : 'Werkformulering'}
-            </strong>
-            <p>{claim.text}</p>
-            {claim.origin === 'ollama' && (
-              <small>Bewerkbare interpretatie bij de AI-selectie. Vergelijk met het citaat.</small>
-            )}
+        <div className="source-overview">
+          <div className="source-heading">
+            <h4>
+              Bronnen <span>{claim.sources.length}</span>
+            </h4>
+            <button
+              type="button"
+              className="button secondary small"
+              aria-expanded={sourcesOpen}
+              aria-controls={sourcePanelId}
+              onClick={() => setSourcesOpen(!sourcesOpen)}
+            >
+              {sourcesOpen
+                ? 'Bronpaneel sluiten'
+                : claim.sources.length
+                  ? 'Alle bronnen'
+                  : 'Zoek bronnen'}
+            </button>
           </div>
-        )}
-        {claim.claim_type && <p>Type: {claimTypes[claim.claim_type]}</p>}
-        {claim.notes && <p className="journalist-note">{claim.notes}</p>}
-        {editing ? (
+          {!sourcesOpen &&
+            (claim.sources.length ? (
+              <ul className="source-references" aria-label="Opgeslagen bronnen">
+                {orderedSources.slice(0, 2).map((source) => (
+                  <li key={source.id}>
+                    <SourceReference source={source} recent={currentSources.has(source.id)} />
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="no-sources">
+                {newInView ? 'Nog niet gezocht' : 'Geen bronnen opgeslagen'}
+              </p>
+            ))}
+        </div>
+        <section
+          className="source-section"
+          id={sourcePanelId}
+          hidden={!sourcesOpen}
+          aria-label="Bronnen bij deze claim"
+        >
+          <div className="source-heading">
+            <h4>Bronnen bij deze claim</h4>
+            <button type="button" className="text-button" onClick={() => setAdding(!adding)}>
+              Zelf toevoegen
+            </button>
+          </div>
+          <p className="small-notice" id={`source-search-help-${claim.id}`}>
+            Je bewerkbare zoekterm gaat naar Wikipedia en Crossref. Het onderwerp helpt de
+            resultaten rangschikken.
+          </p>
           <form
-            className="edit-form"
+            className="search-form"
+            aria-describedby={`source-search-help-${claim.id}`}
             onSubmit={(event) => {
               event.preventDefault();
-              void act(async () => {
-                const version = searchVersion.current;
-                const { query: editedQuery, ...narrative } = fields;
-                const queryChanged = editedQuery !== originalEditQuery.current;
-                await api(`/claims/${claim.id}`, {
-                  method: 'PATCH',
-                  body: JSON.stringify(queryChanged ? fields : narrative),
-                });
-                if (version === searchVersion.current && queryChanged) changeQuery(editedQuery);
-                setEditing(false);
-                await refresh();
-              });
+              void searchSources();
             }}
           >
             <label>
-              Werkformulering
-              <textarea
-                required
-                maxLength={10000}
-                value={fields.text}
-                onChange={(event) => setFields({ ...fields, text: event.target.value })}
-              />
-            </label>
-            <label>
-              {claim.origin === 'ollama' ? 'Controlevoorstel' : 'Onderzoeksaanwijzing'}
-              <textarea
-                required
-                maxLength={3000}
-                value={fields.reason}
-                onChange={(event) => setFields({ ...fields, reason: event.target.value })}
-              />
-            </label>
-            <label>
-              Zoekterm
+              Onderwerp (optioneel)
               <input
+                value={subject}
+                minLength={2}
+                maxLength={100}
+                placeholder="Bijv. staal"
+                onChange={(event) => {
+                  ++searchVersion.current;
+                  setSubject(event.target.value);
+                  setSearch({ kind: 'idle' });
+                }}
+              />
+            </label>
+            <label>
+              Gerichte zoekterm
+              <input
+                aria-label={`Zoekterm voor claim ${index + 1}`}
                 required
                 minLength={2}
                 maxLength={300}
-                value={fields.query}
-                onChange={(event) => setFields({ ...fields, query: event.target.value })}
+                value={query}
+                placeholder="Onderwerp en vaktermen"
+                onChange={(event) => changeQuery(event.target.value)}
               />
             </label>
-            <label>
-              Jouw notities
-              <textarea
-                maxLength={10000}
-                value={fields.notes}
-                onChange={(event) => setFields({ ...fields, notes: event.target.value })}
-              />
-            </label>
-            <div className="button-row">
-              <button disabled={busy} className="button small">
-                Opslaan
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                className="text-button"
-                onClick={() => setEditing(false)}
-              >
-                Annuleren
-              </button>
-            </div>
+            <button
+              className="button small"
+              disabled={search.kind === 'loading'}
+              aria-label={`Zoek bronnen voor claim ${index + 1}`}
+            >
+              Zoek bronnen
+            </button>
           </form>
-        ) : (
-          <div className="source-actions">
-            <button
-              type="button"
-              className="text-button"
-              onClick={() => {
-                originalEditQuery.current = claim.query;
-                setFields(claimFields(claim));
-                setEditing(true);
-              }}
-            >
-              Claim bewerken
-            </button>
-            <button
-              type="button"
-              className="text-button muted"
-              disabled={busy}
-              onClick={() =>
-                void act(async () => {
-                  await api(`/claims/${claim.id}`, { method: 'DELETE' });
-                  await refresh();
-                })
-              }
-            >
-              Verwijderen
-            </button>
-          </div>
-        )}
-      </details>
-      <div className="source-overview">
-        <div className="source-heading">
-          <h4>
-            Bronnen <span>{claim.sources.length}</span>
-          </h4>
-          <button
-            type="button"
-            className="button secondary small"
-            aria-expanded={sourcesOpen}
-            aria-controls={sourcePanelId}
-            onClick={() => setSourcesOpen(!sourcesOpen)}
-          >
-            {sourcesOpen
-              ? 'Bronpaneel sluiten'
-              : claim.sources.length
-                ? 'Alle bronnen'
-                : 'Zoek bronnen'}
-          </button>
-        </div>
-        {!sourcesOpen &&
-          (claim.sources.length ? (
-            <ul className="source-references" aria-label="Opgeslagen bronnen">
-              {orderedSources.slice(0, 2).map((source) => (
-                <li key={source.id}>
-                  <SourceReference source={source} />
-                </li>
-              ))}
-            </ul>
-          ) : (
+          {search.kind === 'idle' && claim.sources.length === 0 && (
             <p className="no-sources">
               {newInView ? 'Nog niet gezocht' : 'Geen bronnen opgeslagen'}
             </p>
-          ))}
-      </div>
-      <section
-        className="source-section"
-        id={sourcePanelId}
-        hidden={!sourcesOpen}
-        aria-label="Bronnen bij deze claim"
-      >
-        <div className="source-heading">
-          <h4>Bronnen bij deze claim</h4>
-          <button type="button" className="text-button" onClick={() => setAdding(!adding)}>
-            Zelf toevoegen
-          </button>
-        </div>
-        <p className="small-notice" id={`source-search-help-${claim.id}`}>
-          Je bewerkbare zoekterm gaat naar Wikipedia en Crossref. Het onderwerp helpt de resultaten
-          rangschikken.
-        </p>
-        <form
-          className="search-form"
-          aria-describedby={`source-search-help-${claim.id}`}
-          onSubmit={(event) => {
-            event.preventDefault();
-            void searchSources();
-          }}
-        >
-          <label>
-            Onderwerp (optioneel)
-            <input
-              value={subject}
-              minLength={2}
-              maxLength={100}
-              placeholder="Bijv. staal"
-              onChange={(event) => {
-                ++searchVersion.current;
-                setSubject(event.target.value);
-                setSearch({ kind: 'idle' });
+          )}
+          {search.kind === 'loading' && (
+            <p role="status" className="search-notice">
+              Bronnen zoeken…
+            </p>
+          )}
+          {search.kind === 'error' && (
+            <p role="alert" className="search-notice">
+              Bronnen zoeken mislukt. {search.message}
+            </p>
+          )}
+          {search.kind === 'result' && (
+            <div className="search-notice">
+              <p role="status" aria-label="Zoeksamenvatting">
+                {search.result.found === 0 &&
+                search.result.providers.some((provider) => !provider.error)
+                  ? 'Geen voldoende relevante resultaten. '
+                  : ''}
+                Nieuw opgeslagen: {search.result.new_source_ids.length}.
+              </p>
+              <ul className="provider-counts" aria-label="Resultaten per provider">
+                {search.result.providers.map((provider) => (
+                  <li key={provider.provider}>
+                    <strong>{provider.provider}</strong> · Zoekterm: {provider.query}
+                    {provider.error ? (
+                      <p role="alert">{provider.error}</p>
+                    ) : (
+                      <p>
+                        {provider.received} ontvangen kandidaten · {provider.relevant} voldoende
+                        relevant · {provider.filtered} gefilterd. Maximaal {provider.requested}{' '}
+                        aangevraagd.
+                      </p>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {sourceRefreshError && (
+            <div className="search-notice">
+              <p role="alert">Opgeslagen bronnen konden niet worden opgehaald.</p>
+              <button type="button" className="text-button" onClick={() => void refreshSources()}>
+                Bronnenlijst verversen
+              </button>
+            </div>
+          )}
+          {orderedSources.length > 0 && (
+            <p className="small-notice">
+              Bronnen helpen bij je onderzoek. Beoordeel zelf wat ze staven.
+            </p>
+          )}
+          {adding && (
+            <SourceForm
+              initial={{ title: '', url: '', excerpt: '', notes: '' }}
+              onCancel={() => setAdding(false)}
+              onSave={async (source) => {
+                await api(`/claims/${claim.id}/sources`, {
+                  method: 'POST',
+                  body: JSON.stringify(source),
+                });
+                setAdding(false);
+                await refresh();
               }}
             />
-          </label>
-          <label>
-            Gerichte zoekterm
-            <input
-              aria-label={`Zoekterm voor claim ${index + 1}`}
-              required
-              minLength={2}
-              maxLength={300}
-              value={query}
-              placeholder="Onderwerp en vaktermen"
-              onChange={(event) => changeQuery(event.target.value)}
+          )}
+          {orderedSources.map((source) => (
+            <SourceCard
+              key={source.id}
+              source={source}
+              previouslySaved={!currentSources.has(source.id)}
+              refresh={refresh}
+              onError={onError}
             />
-          </label>
-          <button
-            className="button small"
-            disabled={search.kind === 'loading'}
-            aria-label={`Zoek bronnen voor claim ${index + 1}`}
-          >
-            Zoek bronnen
+          ))}
+        </section>
+        <div className="claim-controls">
+          <button type="button" className="text-button passage-link" onClick={onShowPassage}>
+            {claim.spans && claim.spans.length > 1 ? 'Toon passages' : 'Toon passage'}
           </button>
-        </form>
-        {search.kind === 'idle' && claim.sources.length === 0 && (
-          <p className="no-sources">{newInView ? 'Nog niet gezocht' : 'Geen bronnen opgeslagen'}</p>
-        )}
-        {search.kind === 'loading' && (
-          <p role="status" className="search-notice">
-            Bronnen zoeken…
-          </p>
-        )}
-        {search.kind === 'error' && (
-          <p role="alert" className="search-notice">
-            Bronnen zoeken mislukt. {search.message}
-          </p>
-        )}
-        {search.kind === 'result' && (
-          <div className="search-notice">
-            <p role="status" aria-label="Zoeksamenvatting">
-              {search.result.found === 0 &&
-              search.result.providers.some((provider) => !provider.error)
-                ? 'Geen voldoende relevante resultaten. '
-                : ''}
-              Nieuw opgeslagen: {search.result.new_source_ids.length}.
-            </p>
-            <ul className="provider-counts" aria-label="Resultaten per provider">
-              {search.result.providers.map((provider) => (
-                <li key={provider.provider}>
-                  <strong>{provider.provider}</strong> · Zoekterm: {provider.query}
-                  {provider.error ? (
-                    <p role="alert">{provider.error}</p>
-                  ) : (
-                    <p>
-                      {provider.received} ontvangen kandidaten · {provider.relevant} voldoende
-                      relevant · {provider.filtered} gefilterd. Maximaal {provider.requested}{' '}
-                      aangevraagd.
-                    </p>
-                  )}
-                </li>
+          <label className="claim-status-control">
+            Onderzoeksstatus
+            <select
+              aria-label={`Onderzoeksstatus voor claim ${index + 1}`}
+              aria-describedby={`research-status-help-${claim.id}`}
+              disabled={pendingStatus !== undefined}
+              value={pendingStatus ?? claim.status}
+              onChange={(event) => {
+                const value = event.target.value;
+                if (Object.hasOwn(claimStatuses, value)) void saveStatus(value as ClaimStatus);
+              }}
+            >
+              {Object.entries(claimStatuses).map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
               ))}
-            </ul>
-          </div>
+            </select>
+          </label>
+        </div>
+        <p id={`research-status-help-${claim.id}`} className="visually-hidden">
+          Afgerond betekent dat het onderzoek is afgesloten.
+        </p>
+        {pendingStatus && (
+          <p className="small-notice" role="status">
+            Status opslaan…
+          </p>
         )}
-        {sourceRefreshError && (
-          <div className="search-notice">
-            <p role="alert">Opgeslagen bronnen konden niet worden opgehaald.</p>
-            <button type="button" className="text-button" onClick={() => void refreshSources()}>
-              Bronnenlijst verversen
+        {statusError && (
+          <p className="small-notice warning" role="alert">
+            {statusError}
+          </p>
+        )}
+        <details className="quote-details">
+          <summary>Details en bewerken</summary>
+          {!claim.anchor_stale && (
+            <button type="button" className="text-button" onClick={onExtendContext}>
+              Context uitbreiden
             </button>
-          </div>
-        )}
-        {adding && (
-          <SourceForm
-            initial={{ title: '', url: '', excerpt: '', notes: '' }}
-            onCancel={() => setAdding(false)}
-            onSave={async (source) => {
-              await api(`/claims/${claim.id}/sources`, {
-                method: 'POST',
-                body: JSON.stringify(source),
-              });
-              setAdding(false);
-              await refresh();
-            }}
-          />
-        )}
-        {orderedSources.map((source) => (
-          <SourceCard
-            key={source.id}
-            source={source}
-            previouslySaved={!currentSources.has(source.id)}
-            refresh={refresh}
-            onError={onError}
-          />
-        ))}
-      </section>
+          )}
+          {claim.text.trim() !== claim.quote.trim() && (
+            <div className="working-statement">
+              <strong>
+                {claim.origin === 'ollama'
+                  ? 'Werkformulering · AI-interpretatie'
+                  : 'Werkformulering'}
+              </strong>
+              <p>{claim.text}</p>
+              {claim.origin === 'ollama' && (
+                <small>
+                  Bewerkbare interpretatie bij de AI-selectie. Vergelijk met het citaat.
+                </small>
+              )}
+            </div>
+          )}
+          {claim.claim_type && <p>Type: {claimTypes[claim.claim_type]}</p>}
+          {claim.notes && <p className="journalist-note">{claim.notes}</p>}
+          {editing ? (
+            <form
+              className="edit-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void act(async () => {
+                  const version = searchVersion.current;
+                  const { query: editedQuery, ...narrative } = fields;
+                  const queryChanged = editedQuery !== originalEditQuery.current;
+                  await api(`/claims/${claim.id}`, {
+                    method: 'PATCH',
+                    body: JSON.stringify(queryChanged ? fields : narrative),
+                  });
+                  if (version === searchVersion.current && queryChanged) changeQuery(editedQuery);
+                  setEditing(false);
+                  await refresh();
+                });
+              }}
+            >
+              <label>
+                Werkformulering
+                <textarea
+                  required
+                  maxLength={10000}
+                  value={fields.text}
+                  onChange={(event) => setFields({ ...fields, text: event.target.value })}
+                />
+              </label>
+              <label>
+                {claim.origin === 'ollama' ? 'Controlevoorstel' : 'Onderzoeksaanwijzing'}
+                <textarea
+                  required
+                  maxLength={3000}
+                  value={fields.reason}
+                  onChange={(event) => setFields({ ...fields, reason: event.target.value })}
+                />
+              </label>
+              <label>
+                Zoekterm
+                <input
+                  required
+                  minLength={2}
+                  maxLength={300}
+                  value={fields.query}
+                  onChange={(event) => setFields({ ...fields, query: event.target.value })}
+                />
+              </label>
+              <label>
+                Jouw notities
+                <textarea
+                  maxLength={10000}
+                  value={fields.notes}
+                  onChange={(event) => setFields({ ...fields, notes: event.target.value })}
+                />
+              </label>
+              <div className="button-row">
+                <button disabled={busy} className="button small">
+                  Opslaan
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  className="text-button"
+                  onClick={() => setEditing(false)}
+                >
+                  Annuleren
+                </button>
+              </div>
+            </form>
+          ) : (
+            <div className="source-actions">
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => {
+                  originalEditQuery.current = claim.query;
+                  setFields(claimFields(claim));
+                  setEditing(true);
+                }}
+              >
+                Claim bewerken
+              </button>
+              <button
+                type="button"
+                className="text-button muted"
+                disabled={busy}
+                onClick={() =>
+                  void act(async () => {
+                    await api(`/claims/${claim.id}`, { method: 'DELETE' });
+                    await refresh();
+                  })
+                }
+              >
+                Verwijderen
+              </button>
+            </div>
+          )}
+        </details>
+      </div>
     </article>
   );
 }

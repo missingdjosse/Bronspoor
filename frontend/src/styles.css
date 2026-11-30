@@ -71,8 +71,8 @@ h4 {
   position: sticky;
   top: 0;
   z-index: 2;
-  min-height: 66px;
-  padding: 12px clamp(16px, 3vw, 52px);
+  min-height: 52px;
+  padding: 8px clamp(14px, 2.2vw, 36px);
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
@@ -82,7 +82,7 @@ h4 {
 }
 .brand {
   font-family: Georgia, serif;
-  font-size: 28px;
+  font-size: 25px;
   letter-spacing: -0.045em;
 }
 .brand a {
@@ -200,7 +200,7 @@ textarea {
 .app-main {
   max-width: 1700px;
   margin-inline: auto;
-  padding: 20px clamp(16px, 3vw, 52px) 18px;
+  padding: 12px clamp(14px, 2.2vw, 36px);
 }
 .workspace {
   background: var(--surface);
@@ -212,8 +212,8 @@ textarea {
   display: flex;
   align-items: center;
   gap: 14px;
-  min-height: 68px;
-  padding: 10px 20px;
+  min-height: 48px;
+  padding: 5px 16px;
   border-bottom: 1px solid var(--line);
   background: var(--paper);
 }
@@ -263,9 +263,9 @@ textarea {
 }
 .split-view {
   display: grid;
-  grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr);
-  min-height: 570px;
-  height: calc(100dvh - 208px);
+  grid-template-columns: minmax(0, 55fr) minmax(0, 45fr);
+  min-height: 430px;
+  height: calc(100dvh - 153px);
 }
 .transcript-panel,
 .claims-panel {
@@ -278,7 +278,7 @@ textarea {
   border-right: 1px solid var(--line);
 }
 .panel-header {
-  padding: 17px 20px;
+  padding: 11px 18px;
   display: flex;
   align-items: baseline;
   justify-content: space-between;
@@ -296,7 +296,7 @@ textarea {
 .transcript-body {
   flex: 1;
   overflow: auto;
-  padding: 0 20px 20px;
+  padding: 0 clamp(14px, 2.3vw, 36px) 24px;
 }
 .panel-hint {
   display: flex;
@@ -308,11 +308,10 @@ textarea {
 }
 .segment {
   display: grid;
-  grid-template-columns: 58px minmax(0, 1fr);
-  gap: 8px;
-  border-bottom: 1px solid var(--line);
+  grid-template-columns: 48px minmax(0, 1fr);
+  gap: 10px;
   border-inline-start: 2px solid transparent;
-  padding: 11px 8px 10px;
+  padding: 6px 8px;
 }
 .segment.selected {
   border-inline-start-color: var(--accent);
@@ -337,8 +336,9 @@ textarea {
   background: var(--selection);
 }
 .segment-text {
-  font-size: 17px;
-  line-height: 1.67;
+  max-width: 66ch;
+  font-size: 1.075rem;
+  line-height: 1.68;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -360,6 +360,11 @@ textarea {
   gap: 4px;
   margin: 4px -5px 0;
 }
+@media (hover: hover) and (pointer: fine) {
+  .segment:not(.selected):not(:hover):not(:focus-within) .segment-actions {
+    opacity: 0;
+  }
+}
 .segment-actions .text-button,
 .segment-claim {
   font-size: 0.735rem;
@@ -380,7 +385,7 @@ textarea {
   background: var(--selection);
 }
 .mark-all {
-  margin-left: auto;
+  margin-left: 2px;
 }
 .selection-bar {
   display: flex;
@@ -393,139 +398,114 @@ textarea {
 }
 
 .claims-panel {
-  background: var(--paper);
+  background: var(--surface);
 }
 .intelligence-header {
-  display: grid;
-  gap: 7px;
-  padding-bottom: 13px;
-}
-.heading-line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 10px;
-}
-.intelligence-header p {
-  color: var(--muted);
-  font-size: 0.84rem;
-  line-height: 1.45;
-}
-.origin-counts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px 14px;
-  color: var(--muted);
-  font-size: 0.73rem;
-}
-.origin-counts strong {
-  color: var(--ink);
-  font-variant-numeric: tabular-nums;
-}
-.claims-toolbar {
-  display: flex;
   align-items: center;
-  justify-content: space-between;
   flex-wrap: wrap;
-  gap: 4px 12px;
-  padding: 8px 15px;
-  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+  background: var(--paper);
 }
-.filters,
-.mobile-panels {
-  gap: 4px;
+.intelligence-header select {
+  max-width: 100%;
+  font-size: 0.81rem;
 }
-.filters {
-  display: flex;
-  flex-wrap: wrap;
-}
-.filters button,
-.mobile-panels button {
+.claims-guidance {
+  font-size: 0.74rem;
   color: var(--muted);
-  background: transparent;
+}
+.mobile-panels button {
   border: 1px solid transparent;
   border-radius: var(--radius);
-  padding: 5px 8px;
-  font-size: 0.77rem;
-}
-.filters button[aria-pressed='true'],
-.mobile-panels button[aria-pressed='true'] {
+  background: transparent;
   color: var(--accent);
-  background: var(--selection);
   font-weight: 650;
+  font-size: 0.82rem;
 }
-.filters button:hover,
+.mobile-panels button[aria-pressed='true'],
 .mobile-panels button:hover {
-  border-color: var(--line);
-}
-.filter-count {
-  color: var(--muted);
-  font-size: 0.73rem;
-  font-variant-numeric: tabular-nums;
+  background: var(--selection);
 }
 .claim-list {
   list-style: none;
   margin: 0;
   padding: 0;
-  max-height: min(36%, 234px);
-  flex: 0 1 auto;
+  flex: 1;
+  min-height: 0;
   overflow: auto;
+}
+.claim-list li {
   border-bottom: 1px solid var(--line);
+}
+.claim-card {
+  overflow-wrap: anywhere;
+}
+.claim-summary {
+  font: inherit;
 }
 .claim-row {
   width: 100%;
+  position: relative;
   display: grid;
-  gap: 4px;
+  gap: 5px;
   text-align: left;
-  padding: 9px 17px;
+  padding: 11px 37px 11px 18px;
   border: 0;
   border-inline-start: 3px solid transparent;
   background: transparent;
   color: var(--ink);
 }
-.claim-list li + li {
-  border-top: 1px solid var(--line);
-}
-.claim-row[aria-pressed='true'] {
-  background: var(--selection);
-  border-inline-start-color: var(--accent);
-}
 .claim-row:hover {
-  background: var(--selection);
+  background: var(--paper);
+}
+.claim-row[aria-expanded='true'] {
+  padding-top: 12px;
+  padding-bottom: 7px;
+  background: #f7f9fc;
+  border-inline-start-color: var(--accent);
 }
 .claim-row:focus-visible {
   outline-offset: -3px;
 }
-.claim-row-quote {
-  display: block;
+.claim-text {
+  font-family: Georgia, serif;
+  font-size: 1rem;
+  line-height: 1.43;
+  font-weight: 700;
+}
+.claim-row[aria-expanded='false'] .claim-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  font-size: 0.92rem;
-  font-weight: 650;
+}
+.claim-row[aria-expanded='true'] .claim-text {
+  white-space: pre-wrap;
+  line-height: 1.36;
+  font-size: 1.08rem;
 }
 .claim-row-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 3px 12px;
-  font-size: 0.72rem;
+  gap: 3px 11px;
+  font-size: 0.75rem;
   color: var(--muted);
 }
-.claim-row-meta span:first-child {
+.claim-origin,
+.claim-toggle-icon {
   color: var(--accent);
   font-weight: 650;
 }
-.claims-body {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  background: var(--surface);
+.claim-toggle-icon {
+  position: absolute;
+  inset-block-start: 12px;
+  inset-inline-end: 15px;
 }
-.claim-card {
-  padding: 16px 20px 20px;
-  overflow-wrap: anywhere;
+.claim-study {
+  border-inline-start: 3px solid var(--accent);
+  padding: 1px 18px 12px;
+  background: #f7f9fc;
 }
-.claim-top,
 .claim-controls,
 .source-heading,
 .source-actions {
@@ -535,27 +515,13 @@ textarea {
   gap: 8px;
   flex-wrap: wrap;
 }
-.claim-top {
-  margin-bottom: 7px;
-}
-.claim-origin {
-  color: var(--accent);
-  font-size: 0.73rem;
-  font-weight: 700;
-}
-.passage-link {
-  padding-right: 0;
-}
-.claim-text {
-  white-space: pre-wrap;
-  font-size: 1.13rem;
-  line-height: 1.45;
-  font-weight: 700;
+.claim-controls {
+  margin-top: 10px;
 }
 .claim-reason {
   font-size: 0.875rem;
-  line-height: 1.55;
-  margin: 10px 0;
+  line-height: 1.46;
+  margin: 5px 0 7px;
   color: var(--muted);
 }
 .claim-reason strong {
@@ -576,7 +542,7 @@ textarea {
   padding-block: 5px;
 }
 .quote-details {
-  margin-block: 10px;
+  margin-block: 7px 2px;
 }
 details {
   font-size: 0.815rem;
@@ -599,8 +565,8 @@ summary {
 
 .source-overview,
 .source-section {
-  margin-top: 12px;
-  padding-top: 10px;
+  margin-top: 8px;
+  padding-top: 7px;
   border-top: 1px solid var(--line);
 }
 .source-heading h4 {
@@ -619,7 +585,7 @@ summary {
 .source-references li {
   display: grid;
   gap: 2px;
-  padding-block: 7px;
+  padding-block: 5px;
 }
 .source-references li + li {
   border-top: 1px solid var(--line);
@@ -786,15 +752,16 @@ summary {
 @media (max-width: 780px) {
   .site-header {
     position: static;
-    grid-template-columns: 1fr;
-    gap: 9px;
-    padding-block: 10px;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 7px 10px;
+    padding-block: 8px;
   }
   .header-actions {
+    grid-column: 1 / -1;
     justify-content: flex-start;
   }
   .workspace-tools {
-    order: 1;
+    flex-wrap: nowrap;
   }
   .workspace-tools select {
     width: auto;
@@ -806,8 +773,8 @@ summary {
   }
   .audio-strip {
     flex-wrap: wrap;
-    gap: 7px;
-    padding: 9px 12px;
+    gap: 5px;
+    padding: 6px 12px;
   }
   .audio-label {
     flex-basis: 100%;
@@ -842,16 +809,15 @@ summary {
     border: 0;
   }
   .panel-header,
-  .claim-card,
+  .claim-study,
   .analysis-state {
     padding-inline: 12px;
   }
   .claim-list {
-    max-height: 170px;
+    overflow: visible;
   }
-  .claims-toolbar,
   .claim-row {
-    padding-inline: 10px;
+    padding-inline: 12px 30px;
   }
   .transcript-body {
     padding-inline: 12px;
