@@ -1,7 +1,7 @@
 import json
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, computed_field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints, computed_field, field_validator
 
 ClaimType = Literal["statistical", "historical", "scientific", "other"]
 ClaimStatus = Literal["open", "investigating", "reviewed", "dismissed"]
@@ -16,11 +16,17 @@ class SegmentEdit(InputModel):
     text: str = Field(min_length=1, max_length=10000)
 
 
-class ClaimCreate(InputModel):
+class ClaimSpan(InputModel):
+    model_config = ConfigDict(str_strip_whitespace=False)
+
     segment_id: str
-    start_char: int = Field(ge=0)
-    end_char: int = Field(gt=0)
+    start_char: int = Field(ge=0, strict=True)
+    end_char: int = Field(gt=0, strict=True)
     quote: str = Field(min_length=1, max_length=10000)
+
+
+class ClaimContext(InputModel):
+    spans: list[ClaimSpan] = Field(min_length=1, max_length=10000)
 
 
 class ClaimContentEdit(InputModel):
@@ -56,9 +62,7 @@ class SourceEdit(InputModel):
         return value
 
 
-class Suggestion(InputModel):
-    segment_id: str
-    quote: str = Field(min_length=1, max_length=10000)
+class Suggestion(ClaimContext):
     reason: str = Field(min_length=1, max_length=3000)
     query: str = Field(min_length=2, max_length=300)
     statement: str | None = None
@@ -66,7 +70,8 @@ class Suggestion(InputModel):
 
 
 class ModelSelection(InputModel):
-    segment_number: int = Field(ge=1, strict=True)
+    start_segment_number: int = Field(ge=1, strict=True)
+    end_segment_number: int = Field(ge=1, strict=True)
     statement: str = Field(min_length=5, max_length=600)
     claim_type: ClaimType
     reason: str = Field(min_length=1, max_length=300)
@@ -123,7 +128,8 @@ class ClaimRecord(ClaimEdit):
     segment_id: str
     start_char: int
     end_char: int
-    quote: str
+    quote: Annotated[str, StringConstraints(strip_whitespace=False)]
+    spans: list[ClaimSpan]
     origin: Literal["manual", "heuristic", "ollama"]
     claim_type: ClaimType | None = None
 

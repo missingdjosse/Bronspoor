@@ -112,7 +112,8 @@ def test_ollama_copies_selected_segment_and_rejects_unknown_segments_and_sources
     payload = {
         "claims": [
             {
-                "segment_number": 1,
+                "start_segment_number": 1,
+                "end_segment_number": 1,
                 "statement": "Er wonen 20 mensen.",
                 "claim_type": "statistical",
                 "reason": "Controleer de telling.",
@@ -143,15 +144,15 @@ def test_ollama_copies_selected_segment_and_rejects_unknown_segments_and_sources
 
     monkeypatch.setattr("app.suggestions.httpx.AsyncClient", FakeClient)
     provider, result = asyncio.run(suggest(Settings(ollama_model="test-local"), [segment]))
-    assert provider == "ollama" and result[0].quote == segment["text"]
+    assert provider == "ollama" and result[0].spans[0].quote == segment["text"]
     assert result[0].claim_type == "statistical"
     payload["claims"][0]["reason"] = "De bewering is onjuist."
     assert asyncio.run(suggest(Settings(ollama_model="test-local"), [segment])) == ("ollama", [])
     payload["claims"][0]["reason"] = "Controleer de telling."
-    payload["claims"][0]["segment_number"] = 2
-    with pytest.raises(ValueError, match="onbestaande passage"):
+    payload["claims"][0]["end_segment_number"] = 2
+    with pytest.raises(ValueError, match="ongeldig passagebereik"):
         asyncio.run(suggest(Settings(ollama_model="test-local"), [segment]))
-    payload["claims"][0]["segment_number"] = 1
+    payload["claims"][0]["end_segment_number"] = 1
     payload["claims"][0]["quote"] = "Er wonen 200 mensen."
     with pytest.raises(ValueError):
         asyncio.run(suggest(Settings(ollama_model="test-local"), [segment]))
@@ -174,17 +175,82 @@ def test_ollama_copies_selected_segment_and_rejects_unknown_segments_and_sources
     first = payload["claims"][0]
     payload["claims"] = [
         first,
-        {**first, "segment_number": 2, "statement": examples[1]["text"], "claim_type": "historical"},
-        {**first, "segment_number": 3, "statement": examples[2]["text"], "claim_type": "scientific"},
-        {**first, "segment_number": 4, "statement": "30 mensen zijn te veel."},
-        {**first, "segment_number": 5, "statement": "De opname is synthetisch."},
-        {**first, "segment_number": 6, "statement": "er wonen 20 mensen!"},
-        {**first, "segment_number": 7, "statement": "De cijfers zijn met 20 procent gestegen."},
-        {**first, "segment_number": 7, "statement": "Daar was het toen hoger."},
-        {**first, "segment_number": 8, "statement": "Er gebeurt van alles in de wereld."},
+        {
+            **first,
+            "start_segment_number": 2,
+            "end_segment_number": 2,
+            "statement": examples[1]["text"],
+            "claim_type": "historical",
+        },
+        {
+            **first,
+            "start_segment_number": 3,
+            "end_segment_number": 3,
+            "statement": examples[2]["text"],
+            "claim_type": "scientific",
+        },
+        {**first, "start_segment_number": 4, "end_segment_number": 4, "statement": "30 mensen zijn te veel."},
+        {
+            **first,
+            "start_segment_number": 5,
+            "end_segment_number": 5,
+            "statement": "De opname is synthetisch.",
+        },
+        {**first, "start_segment_number": 6, "end_segment_number": 6, "statement": "er wonen 20 mensen!"},
+        {
+            **first,
+            "start_segment_number": 7,
+            "end_segment_number": 7,
+            "statement": "De cijfers zijn met 20 procent gestegen.",
+        },
+        {
+            **first,
+            "start_segment_number": 7,
+            "end_segment_number": 7,
+            "statement": "Daar was het toen hoger.",
+        },
+        {
+            **first,
+            "start_segment_number": 8,
+            "end_segment_number": 8,
+            "statement": "Er gebeurt van alles in de wereld.",
+        },
     ]
     _, result = asyncio.run(suggest(Settings(ollama_model="test-local"), examples))
-    assert [claim.claim_type for claim in result] == ["statistical", "historical", "scientific"]
-    assert [claim.quote for claim in result] == [example["text"] for example in examples[:3]]
+    assert [claim.claim_type for claim in result] == [
+        "statistical",
+        "historical",
+        "scientific",
+        "statistical",
+    ]
+    assert [claim.spans[0].quote for claim in result] == [examples[i]["text"] for i in (0, 1, 2, 5)]
+    correction = [
+        {"id": "old", "text": "Het bezoek steeg met 20 procent."},
+        {"id": "new", "text": "Correctie, het was 12 procent."},
+    ]
+    payload["claims"] = [{**first, "statement": "Het bezoek steeg met 20 procent."}]
+    _, result = asyncio.run(suggest(Settings(ollama_model="test-local"), correction))
+    (proposal,) = result
+    assert [span.quote for span in proposal.spans] == [segment["text"] for segment in correction]
+    assert proposal.statement is None
+    elliptic = [
+        {"id": "q", "text": "Is het aantal bezoekers met 20 procent gestegen?"},
+        {"id": "a", "text": "Met 12 procent."},
+        {"id": "l", "text": "Alleen in juli."},
+    ]
+    payload["claims"] = [
+        {
+            **first,
+            "start_segment_number": 2,
+            "end_segment_number": 2,
+            "statement": "Het aantal bezoekers groeide met 12 procent.",
+        }
+    ]
+    _, result = asyncio.run(suggest(Settings(ollama_model="test-local"), elliptic))
+    (proposal,) = result
+    assert [(span.segment_id, span.quote) for span in proposal.spans] == [
+        (segment["id"], segment["text"]) for segment in elliptic
+    ]
+    assert proposal.statement is None
     payload["claims"] = []
     assert asyncio.run(suggest(Settings(ollama_model="test-local"), examples)) == ("ollama", [])

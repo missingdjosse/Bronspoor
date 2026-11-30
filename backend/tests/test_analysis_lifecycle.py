@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.main import create_app
-from app.models import Suggestion
+from app.models import ClaimSpan, Suggestion
 
 
 def test_atomic_queue_serializes_records_and_completes_empty_runs(client, monkeypatch):
@@ -53,8 +53,14 @@ def test_journalist_can_mark_and_edit_status_and_notes_during_analysis(client, m
         segment = segments[1]
         return "ollama", [
             Suggestion(
-                segment_id=segment["id"],
-                quote=segment["text"],
+                spans=[
+                    ClaimSpan(
+                        segment_id=segment["id"],
+                        start_char=0,
+                        end_char=len(segment["text"]),
+                        quote=segment["text"],
+                    )
+                ],
                 statement="Afzonderlijk voorstel",
                 reason="Controleer de oorspronkelijke bron.",
                 query="oorspronkelijke bron",
@@ -153,6 +159,9 @@ def test_legacy_database_is_preserved_and_migration_is_repeatable(tmp_path, monk
         assert before["analysis_status"] == "idle"
         assert before["segments"][0]["text"] == "Bewaarde passage."
         claim = before["claims"][0]
+        assert claim["spans"] == [
+            {"segment_id": "p", "start_char": 0, "end_char": 17, "quote": "Bewaarde passage."}
+        ]
         assert claim["segment_id"] == "p" and claim["notes"] == "Claimnotitie"
         assert claim["status"] == "investigating"
         assert claim["sources"][0]["claim_id"] == "c" and claim["sources"][0]["notes"] == "Bronnotitie"

@@ -47,7 +47,7 @@ class Database:
                     start_char INTEGER NOT NULL, end_char INTEGER NOT NULL, quote TEXT NOT NULL,
                     text TEXT NOT NULL, reason TEXT NOT NULL, query TEXT NOT NULL,
                     origin TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', notes TEXT NOT NULL DEFAULT '',
-                    claim_type TEXT,
+                    claim_type TEXT, context_spans TEXT,
                     UNIQUE(segment_id, start_char, end_char, quote)
                 );
                 CREATE TABLE IF NOT EXISTS sources (
@@ -68,6 +68,8 @@ class Database:
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(claims)")}
             if "claim_type" not in columns:
                 conn.execute("ALTER TABLE claims ADD COLUMN claim_type TEXT")
+            if "context_spans" not in columns:
+                conn.execute("ALTER TABLE claims ADD COLUMN context_spans TEXT")
             conn.execute(
                 "UPDATE recordings SET status='failed', error=? WHERE status IN ('queued','transcribing')",
                 ("De server werd herstart. Upload de opname opnieuw.",),

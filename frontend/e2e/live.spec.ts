@@ -64,10 +64,15 @@ test('Whisper → automatic suggestions → linked passages and live sources →
   );
   expect(suggestions.length).toBeGreaterThan(0);
   for (const claim of suggestions) {
-    const original = analyzed.segments.find((segment) => segment.id === claim.segment_id)!;
-    expect(Array.from(original.text).slice(claim.start_char, claim.end_char).join('')).toBe(
-      claim.quote,
-    );
+    expect(claim.spans?.length).toBeGreaterThan(0);
+    const pieces = claim.spans!.map((span) => {
+      const original = analyzed.segments.find((segment) => segment.id === span.segment_id)!;
+      expect(Array.from(original.text).slice(span.start_char, span.end_char).join('')).toBe(
+        span.quote,
+      );
+      return span.quote;
+    });
+    expect(pieces.join('\n')).toBe(claim.quote);
   }
   const proposal = page.locator('#claim-' + suggestions[0].id);
   await page.locator('#claim-row-' + suggestions[0].id).click();

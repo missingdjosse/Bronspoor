@@ -5,9 +5,17 @@ from uuid import uuid4
 import httpx
 
 from .config import Settings
+from .context import (
+    ContextConflict,
+    ContextSegment,
+    context_columns,
+    context_segments,
+    find_existing_claim,
+    validate_context,
+)
 from .db import Database
 from .models import AnalysisProvider, Suggestion
-from .suggestions import claim_key, suggest
+from .suggestions import suggest
 
 logger = logging.getLogger(__name__)
 
@@ -51,18 +59,14 @@ class AnalysisQueue:
                     ).rowcount
                     if not started:
                         return
-                    segments = [
-                        dict(row)
-                        for row in conn.execute(
-                            "SELECT id,text FROM segments WHERE recording_id=? ORDER BY start",
-                            (recording_id,),
-                        )
-                    ]
+                    segments = context_segments(conn, recording_id)
                 provider, proposals = await suggest(self.settings, segments)
                 self.store(recording_id, segments, provider, proposals)
         except asyncio.CancelledError:
             self.fail(recording_id, "De analyse is onderbroken doordat de server stopte. Probeer opnieuw.")
             raise
+        except ContextConflict as exc:
+            self.fail(recording_id, str(exc))
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             logger.warning("Suggestion provider failed (%s)", type(exc).__name__)
             self.fail(recording_id, "Claimsuggesties niet beschikbaar. Probeer opnieuw of markeer zelf.")
@@ -71,7 +75,7 @@ class AnalysisQueue:
             self.fail(recording_id, "De analyse kon niet worden opgeslagen. Probeer opnieuw.")
 
     def store(
-        self, recording_id: str, segments: list[dict[str, str]], provider: str, proposals: list[Suggestion]
+        self, recording_id: str, segments: list[ContextSegment], provider: str, proposals: list[Suggestion]
     ) -> None:
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -80,46 +84,37 @@ class AnalysisQueue:
             ).fetchone()
             if recording is None or recording["analysis_status"] != "running":
                 return
-            current = {
-                row["id"]: row["text"]
-                for row in conn.execute("SELECT id,text FROM segments WHERE recording_id=?", (recording_id,))
-            }
-            if current != {segment["id"]: segment["text"] for segment in segments}:
+            current = context_segments(conn, recording_id)
+            if current != segments:
                 conn.execute(
                     "UPDATE recordings SET analysis_status='failed', analysis_error=? WHERE id=?",
                     ("Het transcript is ondertussen gewijzigd. Probeer de analyse opnieuw.", recording_id),
                 )
                 return
-            existing_keys = {
-                claim_key(row["text"])
-                for row in conn.execute("SELECT text FROM claims WHERE recording_id=?", (recording_id,))
-            }
             for proposal in proposals:
-                statement = proposal.statement or proposal.quote
-                key = claim_key(statement)
-                if key in existing_keys:
+                spans = validate_context(current, proposal.spans)
+                if find_existing_claim(conn, spans):
                     continue
-                start = current[proposal.segment_id].index(proposal.quote)
-                inserted = conn.execute(
-                    """INSERT OR IGNORE INTO claims
-                       (id,recording_id,segment_id,start_char,end_char,quote,text,reason,query,origin,claim_type)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                segment_id, start, end, quote, snapshot = context_columns(spans)
+                conn.execute(
+                    """INSERT INTO claims
+                       (id,recording_id,segment_id,start_char,end_char,quote,context_spans,text,reason,query,origin,claim_type)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         str(uuid4()),
                         recording_id,
-                        proposal.segment_id,
+                        segment_id,
                         start,
-                        start + len(proposal.quote),
-                        proposal.quote,
-                        statement,
+                        end,
+                        quote,
+                        snapshot,
+                        proposal.statement or quote,
                         proposal.reason,
                         proposal.query,
                         provider,
                         proposal.claim_type,
                     ),
                 )
-                if inserted.rowcount:
-                    existing_keys.add(key)
             conn.execute(
                 "UPDATE recordings SET analysis_status='completed', analysis_provider=?, analysis_error=NULL "
                 "WHERE id=?",

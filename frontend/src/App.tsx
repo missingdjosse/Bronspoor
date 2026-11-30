@@ -4,7 +4,7 @@ import { ClaimCard } from './ClaimCard';
 import { Icon } from './Icon';
 import { Recorder } from './Recorder';
 import { Transcript } from './Transcript';
-import { claimOrigins, claimStatuses } from './types';
+import { claimOrigins, claimSpans, claimStatuses } from './types';
 import type {
   Claim,
   ClaimStatus,
@@ -40,6 +40,7 @@ export default function App() {
   const [newClaims, setNewClaims] = useState<string[]>([]);
   const [pendingStatuses, setPendingStatuses] = useState<Partial<Record<string, ClaimStatus>>>({});
   const [activeClaim, setActiveClaim] = useState<string | null>(null);
+  const [extendingClaim, setExtendingClaim] = useState<string | null>(null);
   const [filter, setFilter] = useState<(typeof filters)[number][0]>('all');
   const [mobilePanel, setMobilePanel] = useState<'transcript' | 'intelligence'>('transcript');
   const [deleteConfirm, setDeleteConfirm] = useState(false);
@@ -50,6 +51,9 @@ export default function App() {
   const readSequence = useRef(0);
   const selectionSequence = useRef(0);
   const statusRequests = useRef(new Set<string>());
+  const noteTranscriptSelection = useCallback(() => {
+    ++selectionSequence.current;
+  }, []);
 
   const fail = useCallback((message: string) => setError(message), []);
   const isCurrent = useCallback(
@@ -79,6 +83,7 @@ export default function App() {
         setNewRecording(null);
         setNewClaims([]);
         setActiveClaim(null);
+        setExtendingClaim(null);
         setNotice('');
         setDeleteConfirm(false);
         setFilter('all');
@@ -194,6 +199,7 @@ export default function App() {
       setNewRecording(result.id);
       setNewClaims([]);
       setActiveClaim(null);
+      setExtendingClaim(null);
       setDeleteConfirm(false);
       setFilter('all');
       setMobilePanel('transcript');
@@ -213,41 +219,61 @@ export default function App() {
     });
   }
   async function mark(selection: Selection) {
-    if (!current || !isCurrent(current.id, view)) return;
+    if (!current || !isCurrent(current.id, view)) return false;
+    if (extendingClaim && selectedClaim?.id !== extendingClaim) {
+      setExtendingClaim(null);
+      fail('De claim voor contextuitbreiding is niet meer geselecteerd. Kies de claim opnieuw.');
+      return false;
+    }
     const id = current.id;
     const selectionRequest = ++selectionSequence.current;
+    const extension = extendingClaim;
     try {
-      const result = await api<RecordingDetail>(`/recordings/${id}/claims`, {
-        method: 'POST',
-        body: JSON.stringify(selection),
-      });
-      if (!isCurrent(id, view)) return;
-      const linked = result.claims.find(
-        (claim) =>
-          claim.segment_id === selection.segment_id &&
-          claim.start_char === selection.start_char &&
-          claim.end_char === selection.end_char &&
-          claim.quote === selection.quote,
+      const result = await api<RecordingDetail>(
+        extension ? `/claims/${extension}/context` : `/recordings/${id}/claims`,
+        { method: extension ? 'PATCH' : 'POST', body: JSON.stringify(selection) },
       );
+      if (!isCurrent(id, view)) return true;
+      const linked = result.claims.find((claim) => {
+        if (extension) return claim.id === extension;
+        const spans = claimSpans(claim);
+        return (
+          spans.length === selection.spans.length &&
+          spans.every((span, index) => {
+            const selected = selection.spans[index];
+            return (
+              span.segment_id === selected.segment_id &&
+              span.start_char === selected.start_char &&
+              span.end_char === selected.end_char &&
+              span.quote === selected.quote
+            );
+          })
+        );
+      });
       await refresh(id, view);
-      if (!linked || !isCurrent(id, view)) return;
-      if (linked.origin !== 'manual') {
+      if (!linked || !isCurrent(id, view)) return true;
+      if (extension) {
+        if (selectionRequest === selectionSequence.current) setExtendingClaim(null);
+      } else if (linked.origin !== 'manual') {
         setNotice('Deze passage is al aan een voorstel gekoppeld.');
       } else if (!current.claims.some((claim) => claim.id === linked.id)) {
         setNewClaims((previous) => [...previous, linked.id]);
       }
-      if (selectionRequest !== selectionSequence.current) return;
+      if (selectionRequest !== selectionSequence.current) return true;
       setActiveClaim(linked.id);
       setFilter('all');
       setMobilePanel('intelligence');
       reveal(`claim-row-${linked.id}`, id, view, selectionRequest);
+      return true;
     } catch (err) {
       if (isCurrent(id, view)) fail(err instanceof Error ? err.message : 'Markeren mislukt.');
+      return false;
     }
   }
   function showClaim(id: string) {
     if (!recordId || !isCurrent(recordId, view)) return;
     setActiveClaim(id);
+    setExtendingClaim(null);
     setMobilePanel('intelligence');
     if (!visibleClaims.some((claim) => claim.id === id)) setFilter('all');
     reveal(`claim-row-${id}`, recordId, view, ++selectionSequence.current);
@@ -288,8 +314,11 @@ export default function App() {
   );
   const segmentsById = new Map(current?.segments.map((segment) => [segment.id, segment]));
   function timestamp(claim: Claim) {
-    const segment = segmentsById.get(claim.segment_id);
-    return segment ? time(segment.start) : '—';
+    const spans = claimSpans(claim);
+    const first = segmentsById.get(spans[0].segment_id);
+    const last = segmentsById.get(spans[spans.length - 1].segment_id);
+    if (!first) return '—';
+    return spans.length > 1 && last ? `${time(first.start)}–${time(last.end)}` : time(first.start);
   }
   const hasSuggestions = current?.claims.some((claim) => claim.origin !== 'manual');
   const canStartAnalysis =
@@ -427,6 +456,7 @@ export default function App() {
                       ++loadSequence.current;
                       currentId.current = null;
                       setCurrent(null);
+                      setExtendingClaim(null);
                       setDeleteConfirm(false);
                       setMobilePanel('transcript');
                       await loadList();
@@ -484,7 +514,15 @@ export default function App() {
                   key={current.id}
                   segments={current.segments}
                   claims={claims}
-                  activeSegment={selectedClaim?.segment_id ?? null}
+                  activeSegments={
+                    selectedClaim ? claimSpans(selectedClaim).map((span) => span.segment_id) : []
+                  }
+                  extending={extendingClaim !== null}
+                  onSelectionChange={noteTranscriptSelection}
+                  onCancelExtension={() => {
+                    ++selectionSequence.current;
+                    setExtendingClaim(null);
+                  }}
                   onSelect={showClaim}
                   onSeek={(seconds) => {
                     if (player.current) {
@@ -550,6 +588,7 @@ export default function App() {
                       aria-pressed={filter === key}
                       onClick={() => {
                         ++selectionSequence.current;
+                        setExtendingClaim(null);
                         setFilter(key);
                       }}
                     >
@@ -617,6 +656,9 @@ export default function App() {
                           <span>{claimOrigins[claim.origin]}</span>
                           <span>{timestamp(claim)}</span>
                           <span>{claimStatuses[claim.status]}</span>
+                          {claim.anchor_stale && (
+                            <span className="warning">Transcript gewijzigd</span>
+                          )}
                           <span>
                             {claim.sources.length} {claim.sources.length === 1 ? 'bron' : 'bronnen'}
                           </span>
@@ -648,6 +690,10 @@ export default function App() {
                     newInView={newRecording === recordId || newClaims.includes(claim.id)}
                     pendingStatus={pendingStatuses[claim.id]}
                     onShowPassage={() => showPassage(claim.id, claim.segment_id)}
+                    onExtendContext={() => {
+                      setExtendingClaim(claim.id);
+                      showPassage(claim.id, claim.segment_id);
+                    }}
                     onChangeStatus={changeClaimStatus}
                     refresh={refreshView}
                     onError={failView}

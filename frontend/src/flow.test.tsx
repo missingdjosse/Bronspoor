@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import App from './App';
@@ -33,6 +33,47 @@ function fixture(): RecordingDetail {
 }
 
 describe('Journalistieke werkruimte', () => {
+  it('preserves a newer transcript selection when an earlier marking finishes', async () => {
+    const segment = fixture().segments[0];
+    let finish!: (saved: boolean) => void;
+    const onMark = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    render(
+      <Transcript
+        segments={[segment]}
+        claims={[]}
+        activeSegments={[]}
+        onSelect={vi.fn()}
+        onSeek={vi.fn()}
+        onMark={onMark}
+        refresh={vi.fn()}
+        onError={vi.fn()}
+      />,
+    );
+    const paragraph = screen.getByText(segment.text);
+    function select(quote: string, release = true) {
+      const start = segment.text.indexOf(quote);
+      const range = document.createRange();
+      range.setStart(paragraph.firstChild!, start);
+      range.setEnd(paragraph.firstChild!, start + quote.length);
+      window.getSelection()!.removeAllRanges();
+      window.getSelection()!.addRange(range);
+      if (release) fireEvent.mouseUp(paragraph);
+      else fireEvent(document, new Event('selectionchange'));
+    }
+    select('De bevolking');
+    await userEvent.click(screen.getByRole('button', { name: 'Markeer claim' }));
+    select('20 procent', false);
+    await act(async () => finish(true));
+    expect(window.getSelection()!.toString()).toBe('20 procent');
+    fireEvent.mouseUp(paragraph);
+    expect(screen.getByText('“20 procent”')).toBeVisible();
+  });
+
   it('allows manual marking while analysis runs and polls for suggestions without restarting it', async () => {
     const user = userEvent.setup();
     const recording = fixture();
@@ -48,12 +89,14 @@ describe('Journalistieke werkruimte', () => {
         if (input === '/api/recordings') data = init?.method === 'POST' ? recording : [];
         if (input === '/api/recordings/r1') data = recording;
         if (input === '/api/recordings/r1/claims') {
-          const body = JSON.parse(String(init?.body));
+          const { spans } = JSON.parse(String(init?.body));
+          const [body] = spans;
           expect(body.quote).toBe(recording.segments[0].text);
           expect(body.end_char).toBe(Array.from(body.quote).length);
           recording.claims = [
             {
               ...body,
+              spans,
               id: 'c1',
               recording_id: 'r1',
               text: body.quote,
@@ -87,6 +130,7 @@ describe('Journalistieke werkruimte', () => {
     recording.claims.push({
       ...recording.claims[0],
       id: 'c2',
+      spans: undefined,
       origin: 'heuristic',
       quote: '20 procent',
       start_char: 20,
@@ -168,7 +212,7 @@ describe('Journalistieke werkruimte', () => {
     const onMark = vi.fn().mockResolvedValue(undefined);
     const props = {
       segments: [segment],
-      activeSegment: null,
+      activeSegments: [],
       onSelect: vi.fn(),
       onSeek: vi.fn(),
       onMark,
@@ -204,10 +248,7 @@ describe('Journalistieke werkruimte', () => {
     fireEvent.mouseUp(element);
     await userEvent.click(screen.getByRole('button', { name: 'Markeer claim' }));
     expect(onMark).toHaveBeenCalledWith({
-      segment_id: 's1',
-      start_char: 12,
-      end_char: 21,
-      quote: '20 mensen',
+      spans: [{ segment_id: 's1', start_char: 12, end_char: 21, quote: '20 mensen' }],
     });
     expect(codePointOffset('🎙️ ab', 4)).toBe(3);
   });
@@ -218,7 +259,7 @@ describe('Journalistieke werkruimte', () => {
       <Transcript
         segments={recording.segments}
         claims={[]}
-        activeSegment={null}
+        activeSegments={[]}
         onSelect={vi.fn()}
         onSeek={vi.fn()}
         onMark={vi.fn()}
@@ -229,6 +270,43 @@ describe('Journalistieke werkruimte', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Bewerken' }));
     expect(screen.getByText(/Bestaande claims bewaren hun originele citaat/)).toBeVisible();
     expect(screen.getByLabelText('Passage bewerken')).toHaveValue(recording.segments[0].text);
+  });
+
+  it('sends partial cross-passage context with code-point offsets and excludes interface text', async () => {
+    const segments = [
+      { ...fixture().segments[0], id: 'q', text: '🎙️ Intro. Steeg het bezoek?' },
+      { ...fixture().segments[0], id: 'a', text: 'Nee, met twaalf procent.' },
+      { ...fixture().segments[0], id: 'l', text: 'Alleen in juli. Volgende vraag.' },
+    ];
+    const onMark = vi.fn().mockResolvedValue(true);
+    render(
+      <Transcript
+        segments={segments}
+        claims={[]}
+        activeSegments={[]}
+        onSelect={vi.fn()}
+        onSeek={vi.fn()}
+        onMark={onMark}
+        refresh={vi.fn()}
+        onError={vi.fn()}
+      />,
+    );
+    const first = screen.getByText(segments[0].text);
+    const last = screen.getByText(segments[2].text);
+    const range = document.createRange();
+    range.setStart(first.firstChild!, segments[0].text.indexOf('Steeg'));
+    range.setEnd(last.firstChild!, segments[2].text.indexOf(' Volgende'));
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseUp(last);
+    await userEvent.click(screen.getByRole('button', { name: 'Markeer claim' }));
+    expect(onMark).toHaveBeenCalledWith({
+      spans: [
+        { segment_id: 'q', start_char: 10, end_char: 27, quote: 'Steeg het bezoek?' },
+        { segment_id: 'a', start_char: 0, end_char: 24, quote: 'Nee, met twaalf procent.' },
+        { segment_id: 'l', start_char: 0, end_char: 15, quote: 'Alleen in juli.' },
+      ],
+    });
   });
 
   it.each(['claim', 'filter'] as const)(

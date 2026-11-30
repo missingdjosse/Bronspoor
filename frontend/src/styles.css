@@ -547,6 +547,7 @@ textarea {
   padding-right: 0;
 }
 .claim-text {
+  white-space: pre-wrap;
   font-size: 1.13rem;
   line-height: 1.45;
   font-weight: 700;

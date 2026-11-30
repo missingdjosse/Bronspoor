@@ -46,7 +46,11 @@ with httpx.Client(base_url=f"http://127.0.0.1:{args.port}/api", timeout=130) as 
     ), suggested
     segments = {s["id"]: s["text"] for s in result["segments"]}
     assert all(
-        segments[c["segment_id"]][c["start_char"] : c["end_char"]] == c["quote"]
+        "\n".join(
+            segments[s["segment_id"]][s["start_char"] : s["end_char"]]
+            for s in c["spans"]
+        )
+        == c["quote"]
         for c in claims
     )
     search_results = []

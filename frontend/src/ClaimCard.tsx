@@ -28,6 +28,7 @@ export function ClaimCard({
   newInView,
   pendingStatus,
   onShowPassage,
+  onExtendContext,
   onChangeStatus,
   refresh,
   onError,
@@ -39,6 +40,7 @@ export function ClaimCard({
   newInView: boolean;
   pendingStatus?: ClaimStatus;
   onShowPassage: () => void;
+  onExtendContext: () => void;
   onChangeStatus: (id: string, status: ClaimStatus) => Promise<void>;
   refresh: () => Promise<void>;
   onError: (message: string) => void;
@@ -106,7 +108,7 @@ export function ClaimCard({
       <div className="claim-top">
         <span className={`claim-origin origin-${claim.origin}`}>{claimOrigins[claim.origin]}</span>
         <button type="button" className="text-button passage-link" onClick={onShowPassage}>
-          Toon passage · {timestamp}
+          {claim.spans && claim.spans.length > 1 ? 'Toon passages' : 'Toon passage'} · {timestamp}
         </button>
       </div>
       <h3 className="claim-text" id={`claim-title-${claim.id}`}>
@@ -157,6 +159,11 @@ export function ClaimCard({
       )}
       <details className="quote-details">
         <summary>Details en bewerken</summary>
+        {!claim.anchor_stale && (
+          <button type="button" className="text-button" onClick={onExtendContext}>
+            Context uitbreiden
+          </button>
+        )}
         {claim.text.trim() !== claim.quote.trim() && (
           <div className="working-statement">
             <strong>

@@ -14,12 +14,23 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from .analysis import AnalysisQueue
 from .config import Settings
+from .context import (
+    ContextConflict,
+    ContextSegment,
+    claim_spans,
+    context_columns,
+    context_is_stale,
+    context_segments,
+    find_existing_claim,
+    validate_context,
+)
 from .db import Database, reserve_analysis
 from .models import (
     ClaimContentEdit,
-    ClaimCreate,
+    ClaimContext,
     ClaimEdit,
     ClaimRecord,
+    ClaimSpan,
     ClaimStatusEdit,
     HealthView,
     RecordingSummary,
@@ -44,6 +55,20 @@ AUDIO_TYPES = {
     ".webm": "audio/webm",
     ".flac": "audio/flac",
 }
+
+
+def checked_context(segments: list[ContextSegment], requested: list[ClaimSpan]) -> list[ClaimSpan]:
+    try:
+        return validate_context(segments, requested)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+def existing_claim(conn: sqlite3.Connection, spans: list[ClaimSpan]) -> str | None:
+    try:
+        return find_existing_claim(conn, spans)
+    except ContextConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 def create_app(settings: Settings | None = None, transcriber: Transcriber | None = None) -> FastAPI:
@@ -103,18 +128,21 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             row["segments"] = [
                 dict(segment)
                 for segment in conn.execute(
-                    "SELECT * FROM segments WHERE recording_id=? ORDER BY start", (recording_id,)
+                    "SELECT * FROM segments WHERE recording_id=? ORDER BY start, rowid", (recording_id,)
                 )
             ]
-            segments = {segment["id"]: segment["text"] for segment in row["segments"]}
+            segments: list[ContextSegment] = [
+                {"id": segment["id"], "text": segment["text"]} for segment in row["segments"]
+            ]
             claims = []
             for stored_claim in conn.execute(
                 "SELECT * FROM claims WHERE recording_id=? ORDER BY rowid", (recording_id,)
             ):
                 claim = dict(stored_claim)
-                claim["anchor_stale"] = (
-                    segments[claim["segment_id"]][claim["start_char"] : claim["end_char"]] != claim["quote"]
-                )
+                spans = claim_spans(stored_claim)
+                claim.pop("context_spans")
+                claim["spans"] = [span.model_dump() for span in spans]
+                claim["anchor_stale"] = context_is_stale(segments, spans)
                 claim["sources"] = [
                     dict(source)
                     for source in conn.execute(
@@ -228,43 +256,79 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         "/api/recordings/{recording_id}/claims",
         status_code=201,
         response_model=RecordingView,
-        responses={200: {"description": "De exacte selectie is al gekoppeld aan een claim."}},
+        responses={
+            200: {"description": "De volledige selectie is al gekoppeld aan een claim."},
+            409: {"description": "Het bereik botst met een andere opgeslagen context."},
+        },
     )
-    def create_claim(recording_id: str, body: ClaimCreate, response: Response):
+    def create_claim(recording_id: str, body: ClaimSpan | ClaimContext, response: Response):
         with db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if conn.execute("SELECT 1 FROM recordings WHERE id=?", (recording_id,)).fetchone() is None:
                 raise HTTPException(404, "Niet gevonden.")
-            segment = conn.execute("SELECT * FROM segments WHERE id=?", (body.segment_id,)).fetchone()
-            if segment is None:
-                raise HTTPException(404, "Niet gevonden.")
             if (
-                segment["recording_id"] != recording_id
-                or segment["text"][body.start_char : body.end_char] != body.quote
-                or body.end_char > len(segment["text"])
+                isinstance(body, ClaimSpan)
+                and conn.execute("SELECT 1 FROM segments WHERE id=?", (body.segment_id,)).fetchone() is None
             ):
-                raise HTTPException(
-                    422,
-                    "Selectie komt niet overeen met het opgeslagen transcript. Vernieuw en selecteer opnieuw.",
-                )
-            inserted = conn.execute(
-                """INSERT INTO claims (id,recording_id,segment_id,start_char,end_char,quote,text,reason,query,origin)
-                   VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(segment_id,start_char,end_char,quote) DO NOTHING""",
-                (
-                    str(uuid4()),
-                    recording_id,
-                    body.segment_id,
-                    body.start_char,
-                    body.end_char,
-                    body.quote,
-                    body.quote,
-                    "Handmatig gemarkeerd. Controleer de oorspronkelijke bron en context.",
-                    body.quote[:300],
-                    "manual",
-                ),
-            )
-            if not inserted.rowcount:
+                raise HTTPException(404, "Niet gevonden.")
+            segments = context_segments(conn, recording_id)
+            spans = checked_context(segments, body.spans if isinstance(body, ClaimContext) else [body])
+            if existing_claim(conn, spans):
                 response.status_code = 200
+            else:
+                segment_id, start, end, quote, snapshot = context_columns(spans)
+                conn.execute(
+                    """INSERT INTO claims (id,recording_id,segment_id,start_char,end_char,quote,context_spans,text,reason,query,origin)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        str(uuid4()),
+                        recording_id,
+                        segment_id,
+                        start,
+                        end,
+                        quote,
+                        snapshot,
+                        quote,
+                        "Handmatig gemarkeerd. Controleer de oorspronkelijke bron en context.",
+                        quote.strip()[:300] if len(quote.strip()) >= 2 else "Context",
+                        "manual",
+                    ),
+                )
+        return detail(recording_id)
+
+    @app.patch("/api/claims/{claim_id}/context", response_model=RecordingView)
+    def extend_claim_context(claim_id: str, body: ClaimContext):
+        with db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            claim = conn.execute("SELECT * FROM claims WHERE id=?", (claim_id,)).fetchone()
+            if claim is None:
+                raise HTTPException(404, "Niet gevonden.")
+            recording_id = claim["recording_id"]
+            segments = context_segments(conn, recording_id)
+            spans = checked_context(segments, body.spans)
+            original = claim_spans(claim)
+            if context_is_stale(segments, original):
+                raise HTTPException(
+                    409, "De bestaande claim verwijst naar gewijzigd transcript. Maak een nieuwe selectie."
+                )
+            selected = {span.segment_id: span for span in spans}
+            for span in original:
+                covering = selected.get(span.segment_id)
+                if (
+                    covering is None
+                    or covering.start_char > span.start_char
+                    or covering.end_char < span.end_char
+                ):
+                    raise HTTPException(422, "Selecteer ook alle tekst van de bestaande claim.")
+            other = existing_claim(conn, spans)
+            if other and other != claim_id:
+                raise HTTPException(
+                    409, "Deze context hoort al bij een andere claim. Beide claims zijn behouden."
+                )
+            conn.execute(
+                "UPDATE claims SET segment_id=?,start_char=?,end_char=?,quote=?,context_spans=? WHERE id=?",
+                (*context_columns(spans), claim_id),
+            )
         return detail(recording_id)
 
     @app.post("/api/recordings/{recording_id}/suggest", status_code=202, response_model=RecordingView)
@@ -295,6 +359,8 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         row = db.one(sql, params)
         if row is None:
             raise HTTPException(404, "Niet gevonden.")
+        row["spans"] = claim_spans(row)
+        row.pop("context_spans")
         return row
 
     @app.delete("/api/claims/{claim_id}", status_code=204)

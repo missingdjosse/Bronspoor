@@ -41,13 +41,16 @@ export const claimOrigins: Record<Claim['origin'], string> = {
   heuristic: 'Herkenningsregel',
 };
 export type ClaimType = 'statistical' | 'historical' | 'scientific' | 'other';
-export interface Claim {
-  id: string;
-  recording_id: string;
+export interface ClaimSpan {
   segment_id: string;
   start_char: number;
   end_char: number;
   quote: string;
+}
+export interface Claim extends ClaimSpan {
+  id: string;
+  recording_id: string;
+  spans?: ClaimSpan[];
   text: string;
   reason: string;
   query: string;
@@ -57,6 +60,9 @@ export interface Claim {
   notes: string;
   anchor_stale: boolean;
   sources: Source[];
+}
+export function claimSpans(claim: Claim): ClaimSpan[] {
+  return claim.spans ?? [claim];
 }
 export interface RecordingSummary {
   id: string;
@@ -81,8 +87,5 @@ export interface Health {
   whisper_model: string;
 }
 export interface Selection {
-  segment_id: string;
-  start_char: number;
-  end_char: number;
-  quote: string;
+  spans: ClaimSpan[];
 }

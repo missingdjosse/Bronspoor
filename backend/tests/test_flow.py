@@ -6,15 +6,21 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.main import create_app
-from app.models import Suggestion
+from app.models import ClaimSpan, Suggestion
 
 
-def test_normalized_ai_claim_keeps_citation_type_and_deduplicates(client, monkeypatch):
+def test_ai_deduplicates_only_identical_context_and_keeps_distinct_references(client, monkeypatch):
     async def select_passages(settings, segments):
         return "ollama", [
             Suggestion(
-                segment_id=segment["id"],
-                quote=segment["text"],
+                spans=[
+                    ClaimSpan(
+                        segment_id=segment["id"],
+                        start_char=0,
+                        end_char=len(segment["text"]),
+                        quote=segment["text"],
+                    )
+                ],
                 reason="Controleer de telling.",
                 query="bevolkingsgroei telling",
                 statement=statement,
@@ -22,6 +28,7 @@ def test_normalized_ai_claim_keeps_citation_type_and_deduplicates(client, monkey
             )
             for segment, statement in [
                 (segments[0], "De bevolking groeide met 20 procent."),
+                (segments[0], "de bevolking groeide met 20 procent!"),
                 (segments[1], "de bevolking groeide met 20 procent!"),
             ]
         ]
@@ -29,7 +36,8 @@ def test_normalized_ai_claim_keeps_citation_type_and_deduplicates(client, monkey
     monkeypatch.setattr("app.analysis.suggest", select_passages)
     recording = upload_ready(client)
     result = wait_for_analysis(client, recording["id"])
-    assert len(result["claims"]) == 1
+    assert len(result["claims"]) == 2
+    assert result["claims"][1]["quote"] == recording["segments"][1]["text"]
     claim = result["claims"][0]
     assert claim["text"] == "De bevolking groeide met 20 procent."
     assert claim["quote"] == recording["segments"][0]["text"] and claim["claim_type"] == "statistical"
@@ -236,8 +244,14 @@ def test_suggestions_do_not_attach_to_concurrently_edited_transcript(client, mon
         assert response.status_code == 200
         return "ollama", [
             Suggestion(
-                segment_id=segment["id"],
-                quote=segment["text"],
+                spans=[
+                    ClaimSpan(
+                        segment_id=segment["id"],
+                        start_char=0,
+                        end_char=len(segment["text"]),
+                        quote=segment["text"],
+                    )
+                ],
                 reason="Controleer de telling.",
                 query="population",
             )
