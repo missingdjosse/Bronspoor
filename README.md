@@ -109,8 +109,6 @@ Tekstselectie wordt per passage verankerd met Unicode-codepuntposities en een or
 
 Op mobiel wissel je tussen **Transcript** en **Intelligence**. Het actieve controlepunt blijft geselecteerd bij het wisselen van tab.
 
-Voor het sollicitatiegesprek zijn er een [technische verantwoording](docs/TECHNISCHE_VERANTWOORDING.md) en een [demo- en gespreksgids](docs/DEMO_EN_GESPREK.md).
-
 ## Technologieën en architectuur
 
 ```text

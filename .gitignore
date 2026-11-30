@@ -17,3 +17,5 @@ frontend/coverage/
 artifacts/
 frontend/test-results/
 frontend/playwright-report/
+/docs/DEMO_EN_GESPREK.md
+/docs/TECHNISCHE_VERANTWOORDING.md
