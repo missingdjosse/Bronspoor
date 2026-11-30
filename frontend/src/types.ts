@@ -1,0 +1,74 @@
+export interface Segment {
+  id: string;
+  recording_id: string;
+  start: number;
+  end: number;
+  text: string;
+}
+export interface Source {
+  metadata?: {
+    authors: string[];
+    publication: string | null;
+    year: number | null;
+    organization: string | null;
+    source_type: string | null;
+    original_url: string | null;
+    doi: string | null;
+    title_terms: string[];
+    abstract_terms: string[];
+  };
+  id: string;
+  claim_id: string;
+  title: string;
+  url: string;
+  excerpt: string;
+  provider: string;
+  query: string;
+  retrieved_at: string;
+  notes: string;
+  provenance: string;
+}
+export type ClaimStatus = 'open' | 'investigating' | 'reviewed' | 'dismissed';
+export type ClaimType = 'statistical' | 'historical' | 'scientific' | 'other';
+export interface Claim {
+  id: string;
+  recording_id: string;
+  segment_id: string;
+  start_char: number;
+  end_char: number;
+  quote: string;
+  text: string;
+  reason: string;
+  query: string;
+  origin: 'manual' | 'heuristic' | 'ollama';
+  claim_type?: ClaimType | null;
+  status: ClaimStatus;
+  notes: string;
+  anchor_stale: boolean;
+  sources: Source[];
+}
+export interface RecordingSummary {
+  id: string;
+  name: string;
+  status: 'queued' | 'transcribing' | 'ready' | 'failed';
+  error: string | null;
+  language: string | null;
+  duration: number | null;
+  created_at: string;
+}
+export interface RecordingDetail extends RecordingSummary {
+  segments: Segment[];
+  claims: Claim[];
+}
+export interface Health {
+  status: string;
+  suggestion_provider: 'ollama' | 'heuristic';
+  ollama_model: string | null;
+  whisper_model: string;
+}
+export interface Selection {
+  segment_id: string;
+  start_char: number;
+  end_char: number;
+  quote: string;
+}
